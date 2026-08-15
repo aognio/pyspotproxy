@@ -1,6 +1,7 @@
+from google.api_core.exceptions import NotFound
 from google.cloud import compute_v1
 from spotproxy.config import GCPConfig
-from .models import Instance
+from .models import Instance, HealthStatus
 
 
 class GCPCompute:
@@ -10,21 +11,34 @@ class GCPCompute:
         self._instances = compute_v1.InstancesClient()
 
     def list_instances(self) -> list[Instance]:
-        """Return Compute Engine instances in the configured zone."""
-
         instances = self._instances.list(
             project=self.config.project,
             zone=self.config.zone,
         )
 
-        return [
-            Instance(
-                name=vm.name,
-                status=vm.status,
-                public_ip=self._get_public_ip(vm),
+        return [self._to_instance(vm) for vm in instances]
+
+    def get_instance(self, name: str) -> Instance | None:
+        """Return an instance by name, or None if it does not exist."""
+
+        try:
+            vm = self._instances.get(
+                project=self.config.project,
+                zone=self.config.zone,
+                instance=name,
             )
-            for vm in instances
-        ]
+        except NotFound:
+            return None
+
+        return self._to_instance(vm)
+
+    @staticmethod
+    def _to_instance(vm: compute_v1.Instance) -> Instance:
+        return Instance(
+            name=vm.name,
+            status=vm.status,
+            public_ip=GCPCompute._get_public_ip(vm),
+        )
 
     @staticmethod
     def _get_public_ip(vm: compute_v1.Instance) -> str | None:
@@ -95,14 +109,29 @@ class GCPCompute:
 
         operation.result()
 
-        vm = self._instances.get(
-            project=self.config.project,
-            zone=self.config.zone,
-            instance=cfg.name,
+        instance = self.get_instance(cfg.name)
+
+        if instance is None:
+            raise RuntimeError(
+                f"Instance {cfg.name!r} disappeared after creation"
+            )
+
+        return instance
+
+    def health(self, instance: Instance) -> HealthStatus:
+    
+        if instance is None:
+            return HealthStatus(
+                exists=False,
+                running=False,
+            )
+
+        return HealthStatus(
+            exists=True,
+            running=instance.status == "RUNNING",
+            public_ip=instance.public_ip,
         )
 
-        return Instance(
-            name=vm.name,
-            status=vm.status,
-            public_ip=self._get_public_ip(vm),
-        )
+    def health_by_instance_name(self, name: str) -> HealthStatus:
+        instance = self.get_instance(name)
+        return self.health(instance)

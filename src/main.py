@@ -5,25 +5,24 @@ from spotproxy.config import Config
 config = Config.from_file("config.toml")
 compute = GCPCompute(config.cloud.gcp)
 
-instances = compute.list_instances()
+name = config.cloud.gcp.instance.name
 
-instance = next(
-    (
-        instance
-        for instance in instances
-        if instance.name == config.cloud.gcp.instance.name
-    ),
-    None,
-)
+instance = compute.get_instance(name)
 
-if instance:
-    print("SpotProxy instance already exists:")
-    print(instance)
-else:
+status = compute.health(instance)
+
+if not status.exists:
     print("No SpotProxy instance found.")
+    print(f"{name}: does not exist")
     print("Creating Spot instance...")
 
     instance = compute.create_instance()
 
     print("Created:")
     print(instance)
+
+elif not status.running:
+    print(f"{name}: exists but is not running")
+else:
+    print(f"{name}: healthy")
+    print(f"Public IP: {status.public_ip}")
