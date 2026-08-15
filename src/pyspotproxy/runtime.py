@@ -36,6 +36,9 @@ class TunnelMetadata(NamedTuple):
     bind_host: str
     bind_port: int
     created_at: str
+    ssh_user: str = ""
+    ssh_port: int = 22
+    vm_identity: str | None = None
 
 
 def get_runtime_dir(env: dict[str, str] | None = None) -> Path:
@@ -234,6 +237,9 @@ def save_tunnel_metadata(metadata: TunnelMetadata) -> None:
             "bind_host": metadata.bind_host,
             "bind_port": metadata.bind_port,
             "created_at": metadata.created_at,
+            "ssh_user": metadata.ssh_user,
+            "ssh_port": metadata.ssh_port,
+            "vm_identity": metadata.vm_identity,
         }, f, indent=2)
 
 
@@ -257,6 +263,9 @@ def load_tunnel_metadata() -> TunnelMetadata | None:
             bind_host=data["bind_host"],
             bind_port=data["bind_port"],
             created_at=data["created_at"],
+            ssh_user=data.get("ssh_user", ""),
+            ssh_port=data.get("ssh_port", 22),
+            vm_identity=data.get("vm_identity"),
         )
     except (json.JSONDecodeError, KeyError):
         return None

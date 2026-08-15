@@ -459,7 +459,7 @@ class Reconciler:
                 _logger.debug("Routing state matches desired state; no action required")
                 return ReconciliationResult(
                     success=True,
-                    message=f"Routing active with {len(config_uids)} users",
+                    message=f"Routing already active with {len(config_uids)} users",
                 )
             _logger.info("Updating routing set...")
             _logger.debug(
@@ -479,7 +479,7 @@ class Reconciler:
 
         return ReconciliationResult(
             success=True,
-            message=f"Routing active with {len(config_uids)} users",
+            message=f"Routing configured with {len(config_uids)} users",
         )
 
     def reconcile_full(self, enable_routing: bool = True) -> ReconciliationResult:
@@ -533,7 +533,7 @@ class Reconciler:
             "vm": "changed" if "provision" in vm_result.message.lower() or "start" in vm_result.message.lower() else "reused",
             "tunnel": "changed" if "started" in tunnel_result.message.lower() else "reused",
             "redsocks": "changed" if "started" in redsocks_result.message.lower() else "reused",
-            "routing": "changed" if "active with" not in routing_result.message.lower() or not routing_result.message.startswith("Routing active with") else "reused",
+            "routing": "reused" if "already active" in routing_result.message.lower() else "changed",
         }
         changed = sum(value == "changed" for value in components.values())
         result = ReconciliationResult(

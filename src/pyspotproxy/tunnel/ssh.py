@@ -286,6 +286,29 @@ class ManagedTunnel:
             pass
         return None
 
+    def _get_listener_pid(self) -> int | None:
+        """Return the PID that owns the configured listening socket."""
+        try:
+            result = subprocess.run(
+                ["ss", "-ltnp", f"sport = :{self._config.bind_port}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            import re
+            match = re.search(r"pid=(\d+)", result.stdout)
+            return int(match.group(1)) if match else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    @staticmethod
+    def _process_uid(pid: int) -> int | None:
+        try:
+            return os.stat(f"/proc/{pid}").st_uid
+        except OSError:
+            return None
+
     def _get_tunnel_info(self) -> TunnelInfo:
         """Get information about the current tunnel state."""
         metadata = load_tunnel_metadata()
@@ -305,8 +328,31 @@ class ManagedTunnel:
         pid = metadata.pid
 
         if self._is_port_listening():
+            listener_pid = self._get_listener_pid()
+            if listener_pid is not None:
+                pid = listener_pid
             process_info = self._get_process_info(pid)
+            process_uid = self._process_uid(pid)
             owned = self._is_owned_process(process_info, metadata)
+            if listener_pid is not None and listener_pid != metadata.pid:
+                owned = False
+            if process_uid is not None and process_uid != os.getuid():
+                owned = False
+            _logger.debug(
+                "Tunnel listener pid=%s uid=%s metadata_pid=%s process=%s owned=%s",
+                listener_pid or "<unavailable>", process_uid or "<unknown>",
+                metadata.pid, process_info or "<unknown>", owned,
+            )
+            if owned:
+                _logger.debug(
+                    "Existing managed tunnel found pid=%s target=%s classification=MANAGED_HEALTHY",
+                    pid, metadata.target_ip,
+                )
+            else:
+                _logger.debug(
+                    "Tunnel classification=FOREIGN; refusing to terminate pid=%s",
+                    pid,
+                )
             return TunnelInfo(
                 running=True,
                 pid=pid,
@@ -341,7 +387,16 @@ class ManagedTunnel:
         if not command or Path(command[0]).name != "ssh":
             return False
         bind = f"{metadata.bind_host}:{metadata.bind_port}"
-        return "-D" in command and bind in command and metadata.target_host in command
+        expected_target = f"{metadata.ssh_user}@{metadata.target_host}" if metadata.ssh_user else metadata.target_host
+        if "-N" not in command or "-D" not in command or bind not in command:
+            return False
+        if expected_target not in command:
+            return False
+        if metadata.ssh_port and "-p" in command:
+            port_index = command.index("-p")
+            if port_index + 1 >= len(command) or command[port_index + 1] != str(metadata.ssh_port):
+                return False
+        return True
 
     def status(self) -> TunnelInfo:
         """Get current tunnel status without modifying anything."""
@@ -373,6 +428,7 @@ class ManagedTunnel:
                     info.pid,
                     public_ip,
                 )
+                _logger.debug("Tunnel decision=reuse pid=%s", info.pid)
                 return
             else:
                 self.stop()
@@ -482,6 +538,8 @@ class ManagedTunnel:
             bind_host=self._config.bind_host,
             bind_port=self._config.bind_port,
             created_at=datetime.now().isoformat(),
+            ssh_user=self._ssh_config.username,
+            ssh_port=self._ssh_config.port,
         )
         save_tunnel_metadata(metadata)
 
