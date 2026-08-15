@@ -28,6 +28,8 @@ from .runtime import (
     SystemState,
     TunnelComponentState,
     VmState,
+    load_vm_identity,
+    save_vm_identity,
 )
 from .ssh import SSHProvisioner
 from .tunnel.ssh import ManagedTunnel, TunnelError
@@ -246,7 +248,9 @@ class Reconciler:
         If the VM was preempted (has a new IP), detects this condition.
         """
         name = self._config.cloud.gcp.instance.name
+        previous_identity = (load_vm_identity() or {}).get("instance_id")
         instance = self._compute.get_instance(name)
+        provisioned = instance is None
 
         if not instance:
             _logger.info("VM does not exist, provisioning...")
@@ -268,12 +272,35 @@ class Reconciler:
         if not health.public_ip:
             raise ReconciliationError("VM has no public IP after provisioning")
 
+        current_identity = getattr(instance, "instance_id", None)
+        if not isinstance(current_identity, (str, int)):
+            current_identity = None
+        elif not isinstance(current_identity, str):
+            current_identity = str(current_identity)
+        replacement = bool(
+            previous_identity and current_identity and previous_identity != current_identity
+        ) or (provisioned and previous_identity is not None)
+        _logger.debug(
+            "VM identity current=%s previous=%s replacement=%s public_ip=%s",
+            current_identity or "<unavailable>", previous_identity or "<none>",
+            replacement, health.public_ip,
+        )
+        self._ssh_provisioner.prepare_for_vm(
+            health.public_ip,
+            replacement=replacement,
+            previous_identity=previous_identity,
+            current_identity=current_identity,
+        )
+
         ssh_status = self._ssh_provisioner.test(health.public_ip)
         if not ssh_status.reachable:
             _logger.info("Waiting for SSH to become reachable...")
             self._ssh_provisioner.wait_until_ready(health.public_ip)
         else:
             _logger.debug("SSH reachable; no wait required")
+
+        if current_identity:
+            save_vm_identity(current_identity, health.public_ip)
 
         _logger.info("VM ready at %s", health.public_ip)
         return ReconciliationResult(

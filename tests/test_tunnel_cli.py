@@ -175,6 +175,32 @@ class TestManagedTunnelStart:
                         managed.start("1.2.3.4", "1.2.3.4")
                         mock_save.assert_called_once()
 
+    def test_start_preserves_ssh_failure_before_terminating(self) -> None:
+        ssh_config = MagicMock()
+        ssh_config.port = 22
+        tunnel_config = MagicMock()
+        tunnel_config.bind_host = "127.0.0.1"
+        tunnel_config.bind_port = 1080
+        tunnel_config.connect_timeout = 10
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 123
+        mock_proc.poll.return_value = 255
+        mock_proc.returncode = 255
+
+        with patch.object(ManagedTunnel, "_get_tunnel_info", return_value=make_info()):
+            with patch.object(ManagedTunnel, "_is_port_listening", return_value=False):
+                with patch("subprocess.Popen", return_value=mock_proc):
+                    managed = ManagedTunnel(ssh_config, tunnel_config)
+                    with patch.object(
+                        managed, "_read_stderr", return_value="Host key verification failed."
+                    ):
+                        with pytest.raises(TunnelError, match="Exit code: 255") as error:
+                            managed.start("1.2.3.4", "1.2.3.4")
+
+        assert "Host key verification failed" in str(error.value)
+        mock_proc.terminate.assert_not_called()
+
 
 class TestManagedTunnelStop:
     """Tests for ManagedTunnel.stop()."""

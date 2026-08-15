@@ -84,6 +84,7 @@ class TestSSHTunnelBuildCommand:
 
         assert "ServerAliveInterval=10" in cmd
         assert "ServerAliveCountMax=3" in cmd
+        assert "StrictHostKeyChecking=accept-new" in cmd
 
     def test_command_includes_connect_timeout(self, ssh_config: SSHConfig, tunnel_config: TunnelConfig) -> None:
         """SSH command should include connect timeout."""

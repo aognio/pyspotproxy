@@ -1,10 +1,13 @@
 import logging
+import subprocess
 import time
 
 from fabric import Connection
 from invoke.exceptions import UnexpectedExit
 
 from ..config import SSHConfig
+from ..diagnostics import format_command, truncate_output
+from .hostkeys import SSHHostKeyManager
 from .models import SSHStatus
 
 
@@ -22,6 +25,7 @@ class SSHTimeoutError(Exception):
 class SSHProvisioner:
     def __init__(self, config: SSHConfig) -> None:
         self._config = config
+        self._host_keys = SSHHostKeyManager(config)
 
     def connection(self, host: str) -> Connection:
         _logger.debug(
@@ -42,14 +46,47 @@ class SSHProvisioner:
 
     def test(self, host: str) -> SSHStatus:
         _logger.debug("Checking SSH connectivity to %s@%s", self._config.username, host)
+        command = self._host_keys.connection_command(host, "echo pyspotproxy-ready")
+        _logger.debug("Executing: %s", format_command(command))
         try:
-            conn = self.connection(host)
-            result = conn.run("echo pyspotproxy-ready", hide=True)
-            _logger.debug("SSH connectivity check reachable=%s", result.ok)
-            return SSHStatus(reachable=(result.ok))
-        except Exception as exc:
-            _logger.debug("SSH connectivity check failed: %s", exc)
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self._config.ready_timeout,
+            )
+            _logger.debug(
+                "SSH connectivity exit_code=%s stdout=%s stderr=%s",
+                result.returncode,
+                truncate_output(result.stdout),
+                truncate_output(result.stderr),
+            )
+            return SSHStatus(reachable=result.returncode == 0)
+        except subprocess.TimeoutExpired as exc:
+            _logger.debug("SSH connectivity timed out: %s", exc)
             return SSHStatus(reachable=False)
+
+    def prepare_for_vm(
+        self,
+        host: str,
+        *,
+        replacement: bool,
+        previous_identity: str | None,
+        current_identity: str | None,
+    ) -> None:
+        """Remove known_hosts state only after a confirmed VM replacement."""
+        _logger.debug(
+            "SSH VM identity previous=%s current=%s replacement=%s",
+            previous_identity or "<none>", current_identity or "<none>", replacement,
+        )
+        if replacement:
+            self._host_keys.remove_stale_entry(
+                host,
+                reason=f"VM identity changed from {previous_identity} to {current_identity}",
+            )
+        else:
+            _logger.debug("VM identity unchanged; preserving existing known_hosts entry")
 
     def wait_until_ready(self, host: str) -> None:
         timeout = self._config.ready_timeout

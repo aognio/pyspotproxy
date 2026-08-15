@@ -20,6 +20,7 @@ class RuntimePaths(NamedTuple):
     supervisor_pid: Path
     supervisor_lock: Path
     supervisor_log: Path
+    vm_identity: Path
 
 
 class RuntimeError(Exception):
@@ -168,7 +169,28 @@ def get_runtime_paths(env: dict[str, str] | None = None) -> RuntimePaths:
         supervisor_pid=runtime_dir / "supervisor.pid",
         supervisor_lock=runtime_dir / "supervisor.lock",
         supervisor_log=runtime_dir / "pyspotproxy.log",
+        vm_identity=runtime_dir / "vm-identity.json",
     )
+
+
+def load_vm_identity() -> dict[str, str] | None:
+    """Load the last known provider identity for the configured VM."""
+    path = get_runtime_paths().vm_identity
+    try:
+        with path.open() as handle:
+            value = json.load(handle)
+        if not isinstance(value, dict) or not value.get("instance_id"):
+            return None
+        return {str(key): str(item) for key, item in value.items()}
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def save_vm_identity(instance_id: str, public_ip: str | None) -> None:
+    """Persist provider identity used to detect VM replacement."""
+    path = get_runtime_paths().vm_identity
+    with path.open("w") as handle:
+        json.dump({"instance_id": instance_id, "public_ip": public_ip or ""}, handle)
 
 
 def is_pyspotproxy_owned_config_path(config_path: str | None) -> bool:

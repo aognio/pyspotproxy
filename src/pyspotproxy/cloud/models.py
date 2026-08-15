@@ -6,6 +6,7 @@ class Instance:
     name: str
     status: str
     public_ip: str | None = None
+    instance_id: str | None = None
 
 
 @dataclass(frozen=True)

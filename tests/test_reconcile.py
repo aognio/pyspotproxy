@@ -217,6 +217,52 @@ class TestReconcilerReconcileVm:
                 assert result.success is True
                 mock_compute.create_instance.assert_not_called()
 
+    def test_replacement_removes_stale_known_hosts_entry(
+        self, mock_config: Config
+    ) -> None:
+        instance = SimpleNamespace(instance_id="new-instance")
+        health = SimpleNamespace(exists=True, running=True, public_ip="1.2.3.4")
+        with patch("pyspotproxy.reconcile.GCPCompute") as MockCompute:
+            compute = MockCompute.return_value
+            compute.get_instance.return_value = instance
+            compute.health.return_value = health
+            with patch("pyspotproxy.reconcile.SSHProvisioner") as MockSSH:
+                ssh = MockSSH.return_value
+                ssh.test.return_value = SimpleNamespace(reachable=True)
+                with patch(
+                    "pyspotproxy.reconcile.load_vm_identity",
+                    return_value={"instance_id": "old-instance"},
+                ), patch("pyspotproxy.reconcile.save_vm_identity"):
+                    Reconciler(mock_config).reconcile_vm()
+
+        ssh.prepare_for_vm.assert_called_once_with(
+            "1.2.3.4", replacement=True,
+            previous_identity="old-instance", current_identity="new-instance",
+        )
+
+    def test_unchanged_identity_preserves_known_hosts(
+        self, mock_config: Config
+    ) -> None:
+        instance = SimpleNamespace(instance_id="same-instance")
+        health = SimpleNamespace(exists=True, running=True, public_ip="1.2.3.4")
+        with patch("pyspotproxy.reconcile.GCPCompute") as MockCompute:
+            compute = MockCompute.return_value
+            compute.get_instance.return_value = instance
+            compute.health.return_value = health
+            with patch("pyspotproxy.reconcile.SSHProvisioner") as MockSSH:
+                ssh = MockSSH.return_value
+                ssh.test.return_value = SimpleNamespace(reachable=True)
+                with patch(
+                    "pyspotproxy.reconcile.load_vm_identity",
+                    return_value={"instance_id": "same-instance"},
+                ), patch("pyspotproxy.reconcile.save_vm_identity"):
+                    Reconciler(mock_config).reconcile_vm()
+
+        ssh.prepare_for_vm.assert_called_once_with(
+            "1.2.3.4", replacement=False,
+            previous_identity="same-instance", current_identity="same-instance",
+        )
+
 
 class TestReconcilerReconcileTunnel:
     """Tests for Reconciler.reconcile_tunnel()."""
@@ -248,6 +294,7 @@ class TestReconcilerReconcileTunnel:
 
                 assert result.success is True
                 assert "5.6.7.8" in result.message
+
                 mock_tunnel.stop.assert_called_once()
                 mock_tunnel.start.assert_called_once()
 

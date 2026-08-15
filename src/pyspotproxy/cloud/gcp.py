@@ -59,6 +59,7 @@ class GCPCompute:
             name=vm.name,
             status=vm.status,
             public_ip=GCPCompute._get_public_ip(vm),
+            instance_id=str(vm.id) if getattr(vm, "id", None) is not None else None,
         )
 
     @staticmethod

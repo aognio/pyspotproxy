@@ -17,6 +17,7 @@ from pathlib import Path
 
 from ..config import SSHConfig, TunnelConfig
 from ..diagnostics import format_command, truncate_output
+from ..ssh.hostkeys import SSHHostKeyManager
 from ..runtime import (
     TunnelMetadata,
     get_runtime_paths,
@@ -63,6 +64,7 @@ class SSHTunnel:
         self._config = tunnel_config
         self._process: subprocess.Popen | None = None
         self._stderr_file: Path | None = None
+        self._host_keys = SSHHostKeyManager(ssh_config)
 
     def _get_temp_dir(self) -> Path:
         """Get the directory for temporary files."""
@@ -86,6 +88,7 @@ class SSHTunnel:
             "-o", f"ConnectTimeout={self._config.connect_timeout}",
             "-o", f"ServerAliveInterval={self._config.server_alive_interval}",
             "-o", f"ServerAliveCountMax={self._config.server_alive_count_max}",
+            *self._host_keys.host_key_options(),
             f"{self._ssh_config.username}@{host}",
         ]
 
@@ -239,6 +242,7 @@ class ManagedTunnel:
         self._ssh_config = ssh_config
         self._config = tunnel_config
         self._stderr_file: Path | None = None
+        self._host_keys = SSHHostKeyManager(ssh_config)
 
     def _read_stderr(self) -> str:
         if self._stderr_file is None:
@@ -390,6 +394,7 @@ class ManagedTunnel:
             "-o", f"ConnectTimeout={self._config.connect_timeout}",
             "-o", f"ServerAliveInterval={self._config.server_alive_interval}",
             "-o", f"ServerAliveCountMax={self._config.server_alive_count_max}",
+            *self._host_keys.host_key_options(),
             f"{self._ssh_config.username}@{host}",
         ]
 
@@ -421,35 +426,50 @@ class ManagedTunnel:
             self._clear_stderr()
             raise TunnelError(f"Failed to start tunnel: {e}") from e
 
-        time.sleep(0.5)
-
-        if proc.poll() is not None:
-            stderr = self._read_stderr()
+        started = time.monotonic()
+        timeout = self._config.connect_timeout
+        if not isinstance(timeout, (int, float)):
+            timeout = 10
+        deadline = started + timeout
+        while time.monotonic() < deadline:
+            exit_code = proc.poll()
+            if exit_code is not None:
+                stderr = self._read_stderr()
+                elapsed = time.monotonic() - started
+                _logger.debug(
+                    "SSH exited before SOCKS listener became ready pid=%s "
+                    "exit_code=%s elapsed=%.2fs stderr=%s",
+                    proc.pid, exit_code, elapsed, stderr or "<empty>",
+                )
+                self._clear_stderr()
+                raise TunnelError(
+                    "SSH exited before SOCKS listener became ready\n"
+                    f"  Exit code: {exit_code}\n"
+                    f"  Elapsed: {elapsed:.2f}s\n"
+                    f"  stderr: {stderr or '<empty>'}"
+                )
+            if self._is_port_listening():
+                break
+            time.sleep(0.25)
+        else:
+            elapsed = time.monotonic() - started
             _logger.debug(
-                "SSH tunnel exited immediately pid=%s exit_code=%s stderr=%s",
-                proc.pid,
-                proc.returncode,
-                stderr or "<empty>",
+                "SOCKS readiness timeout after %.2fs pid=%s; SSH process still alive",
+                elapsed, proc.pid,
             )
-            self._clear_stderr()
-            raise TunnelError(
-                f"Tunnel process exited immediately (exit code {proc.returncode}; "
-                f"stderr: {stderr or '<empty>'})"
-            )
-
-        if not self._is_port_listening():
+            _logger.debug("Terminating SSH process with SIGTERM pid=%s", proc.pid)
             proc.terminate()
             proc.wait(timeout=2)
             stderr = self._read_stderr()
             _logger.debug(
-                "SSH tunnel PID %s did not open SOCKS listener exit_code=%s stderr=%s",
-                proc.pid,
-                proc.returncode,
-                stderr or "<empty>",
+                "SSH terminated by PySpotProxy signal=SIGTERM(15) pid=%s "
+                "exit_code=%s stderr=%s",
+                proc.pid, proc.returncode, stderr or "<empty>",
             )
             self._clear_stderr()
             raise TunnelError(
-                "Tunnel failed to start listening "
+                "SOCKS listener readiness timed out; PySpotProxy terminated SSH "
+                f"with SIGTERM after {elapsed:.2f}s "
                 f"(exit code {proc.returncode}; stderr: {stderr or '<empty>'})"
             )
 

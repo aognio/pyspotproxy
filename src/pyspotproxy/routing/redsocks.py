@@ -217,8 +217,8 @@ class RedsocksManager:
             pids = re.findall(r"pid=(\d+)", result.stdout)
             for pid in pids:
                 command = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode()
-                executable = Path(f"/proc/{pid}/exe").resolve()
-                if "redsocks" in executable.name and str(self._config_path) in command:
+                executable = Path(command.split()[0]).name if command else ""
+                if "redsocks" in executable and str(self._config_path) in command:
                     _logger.debug("Redsocks listener matches system service pid=%s", pid)
                     return True
         except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as exc:
