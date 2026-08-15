@@ -51,10 +51,12 @@ class TestManagedTunnelStatus:
         metadata.pid = 12345
         metadata.target_host = "vm.example.com"
         metadata.target_ip = "1.2.3.4"
+        metadata.bind_host = "127.0.0.1"
+        metadata.bind_port = 1080
 
         with patch("pyspotproxy.tunnel.ssh.load_tunnel_metadata", return_value=metadata):
             with patch.object(ManagedTunnel, "_is_port_listening", return_value=True):
-                with patch.object(ManagedTunnel, "_get_process_info", return_value="/usr/bin/ssh"):
+                with patch.object(ManagedTunnel, "_get_process_info", return_value="/usr/bin/ssh -N -D 127.0.0.1:1080 testuser@vm.example.com"):
                     managed = ManagedTunnel(ssh_config, tunnel_config)
                     info = managed.status()
 

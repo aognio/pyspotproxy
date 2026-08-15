@@ -1,0 +1,439 @@
+"""SpotProxy Reconciler — reusable convergence logic.
+
+The Reconciler knows how to converge the system toward an operational SpotProxy
+state. It is used by:
+    - pyspotproxy start (initial reconciliation)
+    - Supervisor loop (continuous reconciliation)
+    - doctor fix (partial reconciliation)
+
+It does NOT belong to Doctor and is NOT the primary lifecycle manager.
+"""
+
+import logging
+import time
+from dataclasses import dataclass
+
+from .cloud.gcp import GCPCompute
+from .config import Config
+from .proxy import ProxyChecker
+from .proxy.checker import ProxyStatus
+from .routing import NftablesRouter, RedsocksManager
+from .routing.nftables import NftablesError, SubprocessTimeout
+from .routing.redsocks import RedsocksError
+from .runtime import (
+    ComponentState,
+    OperationalState,
+    RedsocksComponentState,
+    RoutingComponentState,
+    SystemState,
+    TunnelComponentState,
+    VmState,
+)
+from .ssh import SSHProvisioner
+from .tunnel.ssh import ManagedTunnel, TunnelError
+
+
+_logger = logging.getLogger(__name__)
+
+
+class ReconciliationError(Exception):
+    """Raised when reconciliation fails at a critical step."""
+    pass
+
+
+class ProxyPathError(ReconciliationError):
+    """Raised when the proxy path cannot be verified."""
+    pass
+
+
+@dataclass
+class ReconciliationResult:
+    """Result of a reconciliation step."""
+    success: bool
+    message: str
+    state: SystemState | None = None
+
+
+class Reconciler:
+    """Reusable convergence logic for SpotProxy.
+
+    Brings the system toward an operational state by ensuring:
+    - Spot VM exists and is running
+    - Persistent SSH SOCKS tunnel is established
+    - Proxy path is verified (exit IP matches VM IP)
+    - redsocks is running
+    - nftables routing is configured
+    - Configured users are in the routing set
+
+    The Reconciler is stateless — it reads current state and converges toward
+    desired state. It does not maintain loop state; that belongs to Supervisor.
+    """
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+        self._compute = GCPCompute(config.cloud.gcp)
+        self._ssh_provisioner = SSHProvisioner(config.ssh)
+        self._managed_tunnel = ManagedTunnel(config.ssh, config.tunnel)
+        self._redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
+        self._router = NftablesRouter()
+
+    def inspect(self) -> SystemState:
+        """Take a snapshot of the current system state.
+
+        This is the observation step — it never modifies anything.
+        """
+        vm_state = self._inspect_vm()
+        tunnel_state = self._inspect_tunnel(vm_state)
+        redsocks_state = self._inspect_redsocks()
+        routing_state = self._inspect_routing()
+
+        supervisor_pid = self._read_supervisor_pid()
+        supervisor_running = self._is_supervisor_alive(supervisor_pid)
+        operational = self._compute_operational_state(
+            vm_state, tunnel_state, redsocks_state, routing_state
+        )
+        if operational == OperationalState.HEALTHY and not supervisor_running:
+            operational = OperationalState.DEGRADED
+
+        return SystemState(
+            operational=operational,
+            supervisor_pid=supervisor_pid,
+            supervisor_running=supervisor_running,
+            vm=vm_state,
+            tunnel=tunnel_state,
+            redsocks=redsocks_state,
+            routing=routing_state,
+        )
+
+    def _inspect_vm(self) -> VmState:
+        """Inspect Spot VM state."""
+        name = self._config.cloud.gcp.instance.name
+        try:
+            instance = self._compute.get_instance(name)
+            if not instance:
+                return VmState(state=ComponentState.MISSING)
+            health = self._compute.health(instance)
+            if not health.exists:
+                return VmState(state=ComponentState.MISSING)
+            return VmState(
+                exists=True,
+                running=health.running,
+                public_ip=health.public_ip,
+                state=ComponentState.HEALTHY if health.running else ComponentState.FAILED,
+            )
+        except Exception:
+            return VmState(state=ComponentState.FAILED)
+
+    def _inspect_tunnel(self, vm_state: VmState) -> TunnelComponentState:
+        """Inspect SOCKS tunnel state."""
+        info = self._managed_tunnel.status()
+        if not info.running:
+            return TunnelComponentState(state=ComponentState.MISSING)
+        healthy = info.owned_by_spotproxy
+        stale = (
+            vm_state.public_ip is not None
+            and info.target_ip is not None
+            and info.target_ip != vm_state.public_ip
+        )
+        if stale:
+            return TunnelComponentState(
+                running=True,
+                owned_by_spotproxy=info.owned_by_spotproxy,
+                pid=info.pid,
+                target_ip=info.target_ip,
+                healthy=False,
+                state=ComponentState.DEGRADED,
+            )
+        return TunnelComponentState(
+            running=info.running,
+            owned_by_spotproxy=info.owned_by_spotproxy,
+            pid=info.pid,
+            target_ip=info.target_ip,
+            healthy=healthy,
+            state=ComponentState.HEALTHY if healthy else ComponentState.FAILED,
+        )
+
+    def _inspect_redsocks(self) -> RedsocksComponentState:
+        """Inspect redsocks state."""
+        listening = self._redsocks.is_listening()
+        return RedsocksComponentState(
+            running=listening,
+            listening=listening,
+            state=ComponentState.HEALTHY if listening else ComponentState.MISSING,
+        )
+
+    def _inspect_routing(self) -> RoutingComponentState:
+        """Inspect nftables routing state."""
+        active = self._router.is_active()
+        if not active:
+            return RoutingComponentState(state=ComponentState.MISSING)
+        runtime_users = self._router.get_runtime_uids()
+        config_uids = []
+        for username in self._config.routing.users:
+            try:
+                uid = self._router._get_uid(username)
+                config_uids.append(uid)
+            except ValueError:
+                pass
+        return RoutingComponentState(
+            active=active,
+            users_configured=len(config_uids),
+            users_runtime=len(runtime_users),
+            state=ComponentState.HEALTHY if active else ComponentState.MISSING,
+        )
+
+    def _compute_operational_state(
+        self,
+        vm: VmState,
+        tunnel: TunnelComponentState,
+        redsocks: RedsocksComponentState,
+        routing: RoutingComponentState,
+    ) -> OperationalState:
+        """Determine overall operational state."""
+        if not vm.exists or not vm.running:
+            return OperationalState.STOPPED
+        if tunnel.healthy and redsocks.listening and routing.active:
+            return OperationalState.HEALTHY
+        return OperationalState.DEGRADED
+
+    def reconcile_vm(self) -> ReconciliationResult:
+        """Ensure the Spot VM exists, is running, and SSH is reachable.
+
+        If the VM is missing, provisions it.
+        If the VM was preempted (has a new IP), detects this condition.
+        """
+        name = self._config.cloud.gcp.instance.name
+        instance = self._compute.get_instance(name)
+
+        if not instance:
+            _logger.info("VM does not exist, provisioning...")
+            public_key = self._config.ssh.public_key.read_text().strip()
+            instance = self._compute.create_instance(
+                ssh_username=self._config.ssh.username,
+                ssh_public_key=public_key,
+            )
+
+        health = self._compute.health(instance)
+
+        if not health.running:
+            _logger.info("VM is stopped, starting...")
+            self._compute.start_instance(instance)
+            health = self._compute.health_by_instance_name(name)
+
+        if not health.public_ip:
+            raise ReconciliationError("VM has no public IP after provisioning")
+
+        if not self._ssh_provisioner.test(health.public_ip).reachable:
+            _logger.info("Waiting for SSH to become reachable...")
+            self._ssh_provisioner.wait_until_ready(health.public_ip)
+
+        _logger.info("VM ready at %s", health.public_ip)
+        return ReconciliationResult(
+            success=True,
+            message=f"VM ready at {health.public_ip}",
+        )
+
+    def reconcile_tunnel(self) -> ReconciliationResult:
+        """Ensure the persistent SOCKS tunnel is running to the correct VM IP.
+
+        Detects stale tunnels (pointing to old VM IP after preemption).
+        """
+        name = self._config.cloud.gcp.instance.name
+        instance = self._compute.get_instance(name)
+        if not instance:
+            raise ReconciliationError("VM does not exist")
+        health = self._compute.health(instance)
+        if not health.running or not health.public_ip:
+            raise ReconciliationError("VM is not running")
+
+        current_ip = health.public_ip
+        info = self._managed_tunnel.status()
+
+        if info.running and info.owned_by_spotproxy:
+            if info.target_ip == current_ip:
+                _logger.debug("Tunnel already healthy at %s", current_ip)
+                return ReconciliationResult(
+                    success=True,
+                    message=f"Tunnel healthy at {current_ip}",
+                )
+            else:
+                _logger.info(
+                    "Tunnel stale: targeting %s, VM is now %s",
+                    info.target_ip,
+                    current_ip,
+                )
+                try:
+                    self._managed_tunnel.stop()
+                except TunnelError:
+                    pass
+
+        if info.running and not info.owned_by_spotproxy:
+            _logger.warning(
+                "Port %d occupied by foreign process %s, cannot manage tunnel",
+                self._config.tunnel.bind_port,
+                info.pid,
+            )
+            raise ReconciliationError(
+                f"Port {self._config.tunnel.bind_port} occupied by foreign process"
+            )
+
+        _logger.info("Starting tunnel to %s", current_ip)
+        try:
+            self._managed_tunnel.start(health.public_ip, current_ip)
+        except TunnelError as e:
+            raise ReconciliationError(f"Failed to start tunnel: {e}") from e
+
+        return ReconciliationResult(
+            success=True,
+            message=f"Tunnel started to {current_ip}",
+        )
+
+    def reconcile_proxy(self) -> ReconciliationResult:
+        """Verify the proxy path works: tunnel + exit IP matches VM IP."""
+        name = self._config.cloud.gcp.instance.name
+        instance = self._compute.get_instance(name)
+        if not instance:
+            raise ReconciliationError("VM does not exist")
+        health = self._compute.health(instance)
+        if not health.running or not health.public_ip:
+            raise ReconciliationError("VM is not running")
+
+        if not self._managed_tunnel.check()[0]:
+            raise ProxyPathError("Tunnel is not healthy")
+
+        checker = ProxyChecker(self._config.proxy, self._config.tunnel)
+        result = checker.check(health.public_ip)
+
+        if not result.reachable:
+            raise ProxyPathError(
+                f"Proxy unreachable: {result.error or 'unknown error'}"
+            )
+
+        if result.observed_ip != health.public_ip:
+            raise ProxyPathError(
+                f"Exit IP mismatch: expected {health.public_ip}, got {result.observed_ip}"
+            )
+
+        _logger.info("Proxy verified: exit IP = %s", result.observed_ip)
+        return ReconciliationResult(
+            success=True,
+            message=f"Proxy verified: exit IP = {result.observed_ip}",
+        )
+
+    def reconcile_redsocks(self) -> ReconciliationResult:
+        """Ensure redsocks is running and listening."""
+        if self._redsocks.is_listening():
+            return ReconciliationResult(success=True, message="redsocks already running")
+
+        try:
+            self._redsocks.start()
+        except RedsocksError as e:
+            raise ReconciliationError(f"Failed to start redsocks: {e}") from e
+
+        if not self._redsocks.is_listening():
+            raise ReconciliationError("redsocks failed to start listening")
+
+        return ReconciliationResult(success=True, message="redsocks started")
+
+    def reconcile_routing(
+        self,
+        enable_routing: bool = True,
+    ) -> ReconciliationResult:
+        """Ensure nftables routing is configured for configured users.
+
+        Args:
+            enable_routing: If True, ensure routing is active.
+                          If False, ensure routing is disabled.
+        """
+        config_uids = []
+        for username in self._config.routing.users:
+            try:
+                uid = self._router._get_uid(username)
+                config_uids.append(uid)
+            except ValueError as e:
+                _logger.warning("Skipping invalid user %s: %s", username, e)
+
+        if not enable_routing:
+            if self._router.is_active():
+                _logger.info("Disabling routing...")
+                self._router.disable()
+            return ReconciliationResult(success=True, message="Routing disabled")
+
+        if self._router.is_active():
+            current_uids = set(self._router.get_runtime_uids())
+            desired_uids = set(config_uids)
+            if current_uids == desired_uids:
+                return ReconciliationResult(
+                    success=True,
+                    message=f"Routing active with {len(config_uids)} users",
+                )
+            _logger.info("Updating routing set...")
+
+        try:
+            self._router.enable(
+                config_uids,
+                list(self._config.routing.ports),
+                self._config.routing.redsocks.bind_port,
+            )
+        except (NftablesError, SubprocessTimeout) as e:
+            raise ReconciliationError(f"Failed to configure nftables: {e}") from e
+
+        return ReconciliationResult(
+            success=True,
+            message=f"Routing active with {len(config_uids)} users",
+        )
+
+    def reconcile_full(self, enable_routing: bool = True) -> ReconciliationResult:
+        """Run full reconciliation in the correct order.
+
+        Args:
+            enable_routing: Whether to enable routing. Set to False when proxy
+                           path is unhealthy to avoid black-holing configured users.
+        """
+        self.reconcile_vm()
+        self.reconcile_tunnel()
+
+        try:
+            self.reconcile_proxy()
+        except ProxyPathError:
+            _logger.warning("Proxy path unhealthy, disabling routing for safety")
+            self.reconcile_routing(enable_routing=False)
+            return ReconciliationResult(
+                success=False,
+                message="Proxy path unhealthy, routing disabled for safety",
+                state=self.inspect(),
+            )
+
+        try:
+            self.reconcile_redsocks()
+        except ReconciliationError:
+            _logger.warning("redsocks unhealthy, disabling routing for safety")
+            self.reconcile_routing(enable_routing=False)
+            raise
+        self.reconcile_routing(enable_routing=enable_routing)
+
+        return ReconciliationResult(success=True, message="Full reconciliation complete")
+
+    def _read_supervisor_pid(self) -> int | None:
+        """Read the supervisor PID from the runtime file."""
+        from .runtime import get_runtime_paths
+        paths = get_runtime_paths()
+        if not paths.supervisor_pid.exists():
+            return None
+        try:
+            return int(paths.supervisor_pid.read_text().strip())
+        except (ValueError, OSError):
+            return None
+
+    def _is_supervisor_alive(self, pid: int | None) -> bool:
+        """Check if a supervisor process is alive."""
+        if pid is None:
+            return False
+        try:
+            import os
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True

@@ -1,0 +1,13 @@
+[Unit]
+Description=SpotProxy supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=pyspotproxy --config /etc/pyspotproxy/config.toml start --foreground
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

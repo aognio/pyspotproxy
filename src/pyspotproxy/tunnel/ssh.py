@@ -282,7 +282,8 @@ class ManagedTunnel:
         pid = metadata.pid
 
         if self._is_port_listening():
-            owned = self._get_process_info(pid) is not None
+            process_info = self._get_process_info(pid)
+            owned = self._is_owned_process(process_info, metadata)
             return TunnelInfo(
                 running=True,
                 pid=pid,
@@ -291,7 +292,7 @@ class ManagedTunnel:
                 bind_host=self._config.bind_host,
                 bind_port=self._config.bind_port,
                 owned_by_spotproxy=owned,
-                process_info=self._get_process_info(pid),
+                process_info=process_info,
             )
 
         clear_tunnel_metadata()
@@ -305,6 +306,19 @@ class ManagedTunnel:
             owned_by_spotproxy=False,
             process_info=None,
         )
+
+    def _is_owned_process(
+        self,
+        process_info: str | None,
+        metadata: TunnelMetadata,
+    ) -> bool:
+        if not process_info:
+            return False
+        command = process_info.split()
+        if not command or Path(command[0]).name != "ssh":
+            return False
+        bind = f"{metadata.bind_host}:{metadata.bind_port}"
+        return "-D" in command and bind in command and metadata.target_host in command
 
     def status(self) -> TunnelInfo:
         """Get current tunnel status without modifying anything."""

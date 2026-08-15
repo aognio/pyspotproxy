@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import tempfile
+import signal
 from pathlib import Path
 
 from ..config import RedsocksConfig, TunnelConfig
@@ -139,17 +140,33 @@ redsocks {{
 
     def stop(self) -> None:
         """Stop redsocks process."""
-        if self._process is None:
+        pid = self._process.pid if self._process is not None else self._read_pid()
+        if pid is None:
             return
 
-        self._process.terminate()
+        if self._process is None and not self._is_owned_pid(pid):
+            _logger.warning("Refusing to stop foreign redsocks process %s", pid)
+            return
+
         try:
-            self._process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait()
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError as e:
+            raise RedsocksError(f"Cannot stop redsocks process {pid}: {e}") from e
+
+        if self._process is not None:
+            try:
+                self._process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
 
         self._process = None
+        try:
+            self._pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
         if self._stderr_file:
             try:
@@ -175,3 +192,16 @@ redsocks {{
         """Restart redsocks process."""
         self.stop()
         self.start()
+
+    def _read_pid(self) -> int | None:
+        try:
+            return int(self._pid_path.read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _is_owned_pid(self, pid: int) -> bool:
+        try:
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode()
+        except (OSError, UnicodeDecodeError):
+            return False
+        return "redsocks" in command and str(self._config_path) in command

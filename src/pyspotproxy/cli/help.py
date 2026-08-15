@@ -43,7 +43,10 @@ class HelpFormatter:
         self._console.print()
         self._console.print("[secondary]Commands[/secondary]")
         self._console.print("  [run]provision[/run]           [secondary]Create and configure the Spot VM[/secondary]")
-        self._console.print("  [run]status[/run]              [secondary]Show current SpotProxy status[/secondary]")
+        self._console.print("  [run]vm-status[/run]          [secondary]Show Spot VM status (low-level)[/secondary]")
+        self._console.print("  [run]start[/run]             [secondary]Start and maintain SpotProxy[/secondary]")
+        self._console.print("  [run]stop[/run]              [secondary]Stop and destroy SpotProxy[/secondary]")
+        self._console.print("  [run]status[/run]            [secondary]Operational status overview[/secondary]")
         self._console.print("  [run]monitor[/run]            [secondary]Continuously monitor the Spot VM[/secondary]")
         self._console.print("  [run]proxy-check[/run]        [secondary]Verify traffic through the SOCKS proxy[/secondary]")
         self._console.print("  [run]route[/run]              [secondary]Manage transparent routing[/secondary]")
@@ -316,6 +319,78 @@ class HelpFormatter:
             self._console.print(f"  [run]{cmd}[/run]")
         self._console.print()
 
+    def print_start_help(self) -> None:
+        """Print help for start subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy start[/bold]")
+        self._console.print()
+        self._console.print("  Start SpotProxy and continuously maintain the service.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy start [options]")
+        self._console.print()
+        self._console.print("[secondary]Options[/secondary]")
+        self._console.print("  [run]--foreground[/run]       [secondary]Run supervisor in foreground (for systemd/containers)[/secondary]")
+        self._console.print()
+        self._console.print("  This command:")
+        self._console.print("  • Ensures Spot VM exists (provisions if missing)")
+        self._console.print("  • Establishes persistent SSH SOCKS tunnel")
+        self._console.print("  • Verifies proxy exit IP matches VM IP")
+        self._console.print("  • Starts redsocks")
+        self._console.print("  • Configures nftables routing")
+        self._console.print("  • Runs a background supervisor that continuously reconciles")
+        self._console.print()
+        self._console.print("[secondary]Normal Operation[/secondary]")
+        self._console.print("  [secondary]pyspotproxy start[/secondary]")
+        self._console.print("  [secondary]pyspotproxy status[/secondary]")
+        self._console.print("  [secondary]pyspotproxy stop[/secondary]")
+        self._console.print()
+        self._console.print("[secondary]Systemd[/secondary]")
+        self._console.print("  [secondary]pyspotproxy start --foreground[/secondary]")
+        self._console.print()
+
+    def print_stop_help(self) -> None:
+        """Print help for stop subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy stop[/bold]")
+        self._console.print()
+        self._console.print("  Stop SpotProxy and destroy the Spot VM.")
+        self._console.print()
+        self._console.print("  [secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy stop")
+        self._console.print()
+        self._console.print("  This command:")
+        self._console.print("  • Stops the background supervisor")
+        self._console.print("  • Removes nftables routing rules")
+        self._console.print("  • Stops pyspotproxy redsocks")
+        self._console.print("  • Stops the managed SSH tunnel")
+        self._console.print("  • Destroys the Spot VM")
+        self._console.print("  • Cleans up runtime state")
+        self._console.print()
+        self._console.print("  [secondary]IMPORTANT: This destroys the cloud VM.[/secondary]")
+        self._console.print()
+        self._console.print("  [secondary]NOTE: SIGTERM / systemctl stop only stops the supervisor[/secondary]")
+        self._console.print("  [secondary]      (does NOT destroy the VM).[/secondary]")
+        self._console.print()
+
+    def print_status_help(self) -> None:
+        """Print help for status subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy status[/bold]")
+        self._console.print()
+        self._console.print("  Show SpotProxy operational status overview.")
+        self._console.print()
+        self._console.print("  [secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy status")
+        self._console.print()
+        self._console.print("  Shows:")
+        self._console.print("  • Supervisor state")
+        self._console.print("  • Spot VM state")
+        self._console.print("  • Tunnel health")
+        self._console.print("  • redsocks state")
+        self._console.print("  • Routing state")
+        self._console.print()
+
 
 # Command registry for help lookup
 HELP_REGISTRY: dict[tuple[str, ...], callable] = {
@@ -332,13 +407,16 @@ HELP_REGISTRY: dict[tuple[str, ...], callable] = {
     ("tunnel", "start"): HelpFormatter().print_tunnel_start_help,
     ("tunnel", "stop"): HelpFormatter().print_tunnel_stop_help,
     ("tunnel", "restart"): HelpFormatter().print_tunnel_restart_help,
+    ("start",): HelpFormatter().print_start_help,
+    ("stop",): HelpFormatter().print_stop_help,
+    ("status",): HelpFormatter().print_status_help,
 }
 
 
 def get_available_commands(path: list[str]) -> list[str]:
     """Get available subcommands for a given path."""
     if not path:
-        return ["provision", "status", "monitor", "proxy-check", "route", "tunnel", "doctor", "destroy", "help"]
+        return ["provision", "vm-status", "start", "stop", "status", "monitor", "proxy-check", "route", "tunnel", "doctor", "destroy", "help"]
     if path == ["route"]:
         return ["enable", "disable", "add", "remove"]
     if path == ["doctor"]:

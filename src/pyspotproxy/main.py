@@ -1,5 +1,10 @@
 import argparse
+import json
+import os
+import select
+import signal
 import sys
+import time
 
 from .cli import CLIConsole
 from .cli.parser import _preparse_presentation_args, SpotProxyArgumentParser
@@ -14,10 +19,233 @@ from .doctor import (
 )
 from .monitoring import SpotProxyMonitor
 from .proxy import ProxyChecker
+from .reconcile import ReconciliationError, Reconciler
 from .routing import NftablesRouter, RedsocksManager, RoutingStatus, UserStatus
+from .runtime import OperationalState, SystemState
 from .ssh import SSHProvisioner
+from .supervisor import (
+    Supervisor,
+    ensure_single_supervisor,
+    is_supervisor_running,
+    release_supervisor_lock,
+    run_supervisor,
+)
 from .tunnel import SSHTunnel, TunnelError
 from .tunnel.ssh import ManagedTunnel
+
+
+def service_status(config: Config, console: CLIConsole) -> None:
+    """Show comprehensive SpotProxy operational status.
+
+    This is the top-level status command that shows:
+    - Supervisor state
+    - Cloud VM state
+    - Tunnel state
+    - redsocks state
+    - Routing state
+    - Proxy health
+    """
+    reconciler = Reconciler(config)
+    state = reconciler.inspect()
+
+    if state.operational == OperationalState.HEALTHY:
+        console.success("SpotProxy running")
+    elif state.operational == OperationalState.DEGRADED:
+        console.warning("SpotProxy degraded")
+    else:
+        console.warning("SpotProxy stopped")
+
+    console.print()
+
+    if state.supervisor_running:
+        console.kv("Supervisor", f"PID {state.supervisor_pid}")
+    else:
+        console.kv("Supervisor", "not running")
+
+    vm = state.vm
+    if vm.exists:
+        sym = console._symbols["running"] if vm.running else console._symbols["inactive"]
+        console.kv("Spot VM", f"{sym} {vm.public_ip or 'no IP'}")
+    else:
+        console.kv("Spot VM", f"{console._symbols['warning']} absent")
+
+    tunnel = state.tunnel
+    if tunnel.running:
+        if tunnel.healthy:
+            console.kv("Tunnel", f"{console._symbols['running']} healthy")
+            if tunnel.target_ip:
+                console.kv("Exit IP", tunnel.target_ip)
+        else:
+            console.kv("Tunnel", f"{console._symbols['warning']} stale/unknown")
+    else:
+        console.kv("Tunnel", f"{console._symbols['inactive']} stopped")
+
+    redsocks = state.redsocks
+    if redsocks.listening:
+        console.kv("Redsocks", f"{console._symbols['running']} listening")
+    else:
+        console.kv("Redsocks", f"{console._symbols['inactive']} stopped")
+
+    routing = state.routing
+    if routing.active:
+        console.kv("Routing", f"{console._symbols['running']} active")
+        console.kv("Users", f"{routing.users_runtime} routed")
+    else:
+        console.kv("Routing", f"{console._symbols['inactive']} disabled")
+
+
+def service_start(
+    config: Config,
+    console: CLIConsole,
+    foreground: bool = False,
+) -> None:
+    """Start SpotProxy as a managed service.
+
+    Args:
+        config: SpotProxy configuration
+        console: CLI console for output
+        foreground: If True, run supervisor directly. If False, daemonize.
+    """
+    if is_supervisor_running():
+        console.success("SpotProxy is already running")
+        console.print()
+        service_status(config, console)
+        return
+
+    if not ensure_single_supervisor():
+        console.warning("Another supervisor process is starting")
+        service_status(config, console)
+        return
+
+    console.print()
+    console.operation("Starting SpotProxy...")
+
+    if foreground:
+        console.detail("Running in foreground mode")
+        exit_code = run_supervisor(config)
+        sys.exit(exit_code)
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        os.setsid()
+        os.close(0)
+        os.close(1)
+        os.close(2)
+        devnull = os.open("/dev/null", os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        os.close(devnull)
+
+        try:
+            exit_code = run_supervisor(config, startup_fd=write_fd)
+        finally:
+            os.close(write_fd)
+            release_supervisor_lock()
+        os._exit(exit_code)
+
+    os.close(write_fd)
+    exit_code = 1
+    startup_message = "Supervisor did not report startup"
+    ready, _, _ = select.select([read_fd], [], [], 30)
+    if ready:
+        with os.fdopen(read_fd) as startup_pipe:
+            line = startup_pipe.readline()
+        try:
+            startup = json.loads(line)
+            exit_code = 0 if startup.get("success") else 1
+            startup_message = startup.get("message", startup_message)
+        except json.JSONDecodeError:
+            startup_message = line.strip() or startup_message
+    else:
+        os.close(read_fd)
+
+    if exit_code == 0:
+        console.success("SpotProxy started")
+        console.detail(startup_message)
+        console.print()
+        service_status(config, console)
+    else:
+        console.error(f"SpotProxy startup degraded: {startup_message}")
+        sys.exit(1)
+
+
+def service_stop(config: Config, console: CLIConsole) -> None:
+    """Stop SpotProxy completely.
+
+    This intentionally destroys the VM and converges toward the DOWN state.
+    Safe and idempotent when already stopped.
+
+    This is NOT the same as SIGTERM (which only stops the supervisor loop).
+    """
+    console.print()
+    console.operation("Stopping SpotProxy...")
+
+    from .runtime import get_runtime_paths
+    paths = get_runtime_paths()
+
+    if is_supervisor_running():
+        console.detail("Stopping supervisor...")
+        try:
+            pid = int(paths.supervisor_pid.read_text().strip())
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(5):
+                if not is_supervisor_running():
+                    break
+                time.sleep(0.5)
+        except (ValueError, OSError, ProcessLookupError):
+            pass
+
+    console.print()
+    console.operation("Removing routing...")
+    router = NftablesRouter()
+    try:
+        router.disable()
+        console.success("Routing removed")
+    except Exception as e:
+        console.warning(f"Could not remove routing: {e}")
+
+    console.operation("Stopping redsocks...")
+    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
+    try:
+        redsocks.stop()
+        console.success("Redsocks stopped")
+    except Exception as e:
+        console.warning(f"Could not stop redsocks: {e}")
+
+    console.operation("Stopping tunnel...")
+    managed = ManagedTunnel(config.ssh, config.tunnel)
+    try:
+        managed.stop()
+        console.success("Tunnel stopped")
+    except TunnelError:
+        console.warning("Tunnel already stopped or not owned by spotproxy")
+    except Exception as e:
+        console.warning(f"Could not stop tunnel: {e}")
+
+    console.operation("Destroying Spot VM...")
+    compute = GCPCompute(config.cloud.gcp)
+    name = config.cloud.gcp.instance.name
+    try:
+        if compute.delete_instance_by_name(name):
+            console.success("VM destroyed")
+        else:
+            console.warning("VM does not exist")
+    except Exception as e:
+        console.warning(f"Could not destroy VM: {e}")
+
+    console.operation("Cleaning runtime state...")
+    try:
+        paths.supervisor_pid.unlink(missing_ok=True)
+        paths.supervisor_lock.unlink(missing_ok=True)
+    except OSError:
+        pass
+    console.success("Runtime cleaned")
+
+    console.print()
+    console.success("SpotProxy stopped")
 
 
 def tunnel_status(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
@@ -174,7 +402,8 @@ def provision(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
     console.kv("Public IP", health.public_ip)
 
 
-def status(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
+def vm_status(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
+    """Show the Spot VM status (low-level)."""
     name = config.cloud.gcp.instance.name
     health = compute.health_by_instance_name(name)
 
@@ -698,10 +927,18 @@ def doctor_diagnose(config: Config, console: CLIConsole) -> None:
 
 
 def doctor_fix(config: Config, console: CLIConsole) -> None:
-    """Run doctor diagnostics and fix any fixable issues."""
-    compute = GCPCompute(config.cloud.gcp)
-    vm_public_ip = _get_vm_public_ip(compute, config)
-    ctx = _create_doctor_context(config, vm_public_ip)
+    """Repair environmental/operational issues.
+
+    Doctor fix handles:
+    - Missing packages (redsocks, nftables, openssh-client)
+    - System redsocks service conflicts
+    - Stale pyspotproxy runtime state
+
+    For full service lifecycle, use: pyspotproxy start
+    """
+    from .reconcile import ReconciliationError, Reconciler
+
+    ctx = _create_doctor_context(config, None)
     doctor = Doctor(ctx)
 
     console.print()
@@ -711,7 +948,6 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
     fixable_errors = report.fixable_issues
     fixable_warnings = report.fixable_warnings
     manual_issues = report.manual_issues
-
     has_fixable = fixable_errors or fixable_warnings or doctor._has_system_redsocks_conflict()
 
     if report.healthy and not has_fixable:
@@ -728,19 +964,6 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
         console.print("[secondary]Issues requiring manual intervention:[/secondary]")
         for check in manual_issues:
             console.print(f"  - {check.name}: {check.message}")
-        sys.exit(1)
-
-    tunnel_needed = any(
-        c.name == "Tunnel" and c.status == DoctorCheckStatus.WARNING and c.fixable
-        for c in report.checks
-    )
-
-    if tunnel_needed and not vm_public_ip:
-        console.print()
-        console.error("Cannot start tunnel: VM is not running")
-        console.print()
-        console.print(f"[bold]pyspotproxy doctor[/bold]")
-        _render_report(report, console)
         sys.exit(1)
 
     missing = doctor.get_missing_packages()
@@ -770,17 +993,21 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
         else:
             final_report, _, service_actions = doctor.fix()
 
-    if tunnel_needed and vm_public_ip:
+    compute = GCPCompute(config.cloud.gcp)
+    vm_public_ip = _get_vm_public_ip(compute, config)
+    if vm_public_ip:
         console.print()
-        console.operation("Starting persistent tunnel...")
+        console.operation("Verifying service path...")
         try:
-            from .tunnel.ssh import ManagedTunnel
-            managed = ManagedTunnel(config.ssh, config.tunnel)
-            managed.start(vm_public_ip, vm_public_ip)
-            console.success("Tunnel started")
-        except TunnelError as e:
-            console.error(f"Tunnel error: {e}")
-            sys.exit(1)
+            reconciler = Reconciler(config)
+            result = reconciler.reconcile_full(enable_routing=True)
+            if result.success:
+                console.success("Service path operational")
+            else:
+                console.warning(f"Service path degraded: {result.message}")
+        except ReconciliationError as e:
+            console.warning(f"Service path repair failed: {e}")
+            console.print("[secondary]Run: pyspotproxy start[/secondary]")
 
     console.print()
     console.operation("Verifying...")
@@ -838,8 +1065,28 @@ def parse_args() -> argparse.Namespace:
     )
 
     subparsers.add_parser(
+        "vm-status",
+        help="Show Spot VM status (low-level)",
+    )
+
+    start_parser = subparsers.add_parser(
+        "start",
+        help="Start SpotProxy and continuously maintain service",
+    )
+    start_parser.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Run supervisor in foreground (for systemd/containers)",
+    )
+
+    subparsers.add_parser(
+        "stop",
+        help="Stop SpotProxy and destroy the Spot VM",
+    )
+
+    subparsers.add_parser(
         "status",
-        help="Show the Spot VM status",
+        help="Show SpotProxy operational status",
     )
 
     subparsers.add_parser(
@@ -1006,6 +1253,10 @@ def parse_args() -> argparse.Namespace:
     help_tunnel_subparsers.add_parser("stop", help="Show tunnel stop help")
     help_tunnel_subparsers.add_parser("restart", help="Show tunnel restart help")
 
+    help_subparsers.add_parser("start", help="Show start help")
+    help_subparsers.add_parser("stop", help="Show stop help")
+    help_subparsers.add_parser("status", help="Show status help")
+
     return parser.parse_args()
 
 
@@ -1044,8 +1295,17 @@ def main() -> None:
         case "provision":
             provision(compute, config, console)
 
+        case "vm-status":
+            vm_status(compute, config, console)
+
         case "status":
-            status(compute, config, console)
+            service_status(config, console)
+
+        case "start":
+            service_start(config, console, foreground=args.foreground)
+
+        case "stop":
+            service_stop(config, console)
 
         case "monitor":
             monitor(compute, config, console)
@@ -1090,6 +1350,8 @@ def main() -> None:
                     show_help(["tunnel"], style=cli_style, monochrome=monochrome)
                 else:
                     show_help(["tunnel", args.help_tunnel_command], style=cli_style, monochrome=monochrome)
+            elif args.help_command in ("start", "stop", "status"):
+                show_help([args.help_command], style=cli_style, monochrome=monochrome)
             else:
                 show_help([args.help_command], style=cli_style, monochrome=monochrome)
             sys.exit(0)

@@ -1,0 +1,243 @@
+"""SpotProxy Supervisor — continuous reconciliation loop.
+
+The Supervisor runs the Reconciler in a loop, maintaining the SpotProxy service
+toward the desired operational state. It:
+
+- Periodically inspects and reconciles all components
+- Detects and repairs: VM preemption, tunnel death, redsocks death, nftables drift
+- Temporarily disables routing when proxy path is unhealthy
+- Handles SIGTERM gracefully (stop loop only, do NOT destroy VM)
+
+Used by:
+    - pyspotproxy start (background)
+    - pyspotproxy start --foreground (foreground)
+
+Both use the SAME supervisor loop; the only difference is process/background behavior.
+"""
+
+import logging
+import json
+import os
+import signal
+import select
+from threading import Event
+
+from .config import Config
+from .reconcile import ReconciliationError, Reconciler
+
+
+_logger = logging.getLogger(__name__)
+
+
+class Supervisor:
+    """Continuous reconciliation supervisor for SpotProxy.
+
+    Runs the Reconciler in a loop with the configured monitoring interval.
+    Handles SIGTERM gracefully — stops the loop without destroying the VM.
+
+    This class is NOT the lifecycle command (start/stop). It is the engine
+    that both commands share.
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        interval: int | None = None,
+    ) -> None:
+        self._config = config
+        self._interval = config.monitoring.interval if interval is None else interval
+        self._reconciler = Reconciler(config)
+        self._running = Event()
+        self._stop_event = Event()
+        self._started = Event()
+        self._exit_code = 0
+
+    def run(self, console=None, startup_fd: int | None = None) -> int:
+        """Run the supervisor loop.
+
+        This is the main entry point for both foreground and background modes.
+        Returns the exit code (0 = clean, non-zero = error).
+
+        Args:
+            console: Optional CLIConsole for output during reconciliation.
+        """
+        self._running.set()
+        self._stop_event.clear()
+        self._started.set()
+
+        _logger.info("Supervisor starting, interval=%ds", self._interval)
+        self._write_pid()
+
+        if console:
+            console.detail(f"Supervisor PID {os.getpid()}")
+
+        iteration = 0
+        try:
+            while self._running.is_set():
+                iteration += 1
+                _logger.debug("Supervisor iteration %d", iteration)
+
+                try:
+                    result = self._reconciler.reconcile_full(enable_routing=True)
+                    self._notify_startup(startup_fd, result.success, result.message)
+                    if console:
+                        if result.success:
+                            console.detail(f"[{iteration}] OK: {result.message}")
+                        else:
+                            console.detail(f"[{iteration}] DEGRADED: {result.message}")
+                except ReconciliationError as e:
+                    _logger.warning("Reconciliation failed: %s", e)
+                    self._notify_startup(startup_fd, False, str(e))
+                    if console:
+                        console.detail(f"[{iteration}] ERROR: {e}")
+                    self._exit_code = 1
+
+                startup_fd = None
+                self._wait_for_interval()
+        finally:
+            _logger.info("Supervisor stopping cleanly")
+            self._clear_pid()
+        return self._exit_code
+
+    def _wait_for_interval(self) -> None:
+        """Wait for the monitoring interval, responding to signals."""
+        self._stop_event.wait(max(0, self._interval))
+
+    def _notify_startup(
+        self,
+        startup_fd: int | None,
+        success: bool,
+        message: str,
+    ) -> None:
+        if startup_fd is None:
+            return
+        payload = json.dumps({"success": success, "message": message})
+        try:
+            os.write(startup_fd, (payload + "\n").encode())
+        except OSError:
+            pass
+
+    def stop(self) -> None:
+        """Signal the supervisor loop to stop.
+
+        This does NOT destroy the VM. It only stops the reconciliation loop.
+        """
+        _logger.info("Supervisor stop requested")
+        self._running.clear()
+        self._stop_event.set()
+
+    def started(self) -> bool:
+        """Return True once the supervisor has started running."""
+        return self._started.is_set()
+
+    def _write_pid(self) -> None:
+        """Write the supervisor PID to the runtime file."""
+        from .runtime import get_runtime_paths
+        paths = get_runtime_paths()
+        try:
+            paths.base_dir.mkdir(parents=True, exist_ok=True)
+            paths.supervisor_pid.write_text(str(os.getpid()))
+        except OSError as e:
+            _logger.warning("Could not write supervisor PID file: %s", e)
+
+    def _clear_pid(self) -> None:
+        """Remove the supervisor PID file."""
+        from .runtime import get_runtime_paths
+        paths = get_runtime_paths()
+        try:
+            paths.supervisor_pid.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def run_supervisor(
+    config: Config,
+    interval: int | None = None,
+    startup_fd: int | None = None,
+) -> int:
+    """Run the supervisor directly (foreground mode).
+
+    Used by:
+        pyspotproxy start --foreground
+        Supervisor loop in foreground
+
+    Args:
+        config: SpotProxy configuration
+        interval: Override monitoring interval
+
+    Returns:
+        Exit code (0 = clean shutdown, non-zero = error)
+    """
+    supervisor = Supervisor(config, interval)
+
+    def sigterm_handler(signum, frame):
+        _logger.info("Received SIGTERM, stopping supervisor...")
+        supervisor.stop()
+
+    def sigint_handler(signum, frame):
+        _logger.info("Received SIGINT, stopping supervisor...")
+        supervisor.stop()
+
+    signal.signal(signal.SIGTERM, sigterm_handler)
+    signal.signal(signal.SIGINT, sigint_handler)
+
+    try:
+        return supervisor.run(startup_fd=startup_fd)
+    finally:
+        release_supervisor_lock()
+
+
+def is_supervisor_running() -> bool:
+    """Check if a supervisor process is currently running."""
+    from .runtime import get_runtime_paths
+    paths = get_runtime_paths()
+    if not paths.supervisor_pid.exists():
+        return False
+    try:
+        pid = int(paths.supervisor_pid.read_text().strip())
+        os.kill(pid, 0)
+        return True
+    except (ValueError, OSError, ProcessLookupError, PermissionError):
+        try:
+            paths.supervisor_pid.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def ensure_single_supervisor() -> bool:
+    """Ensure only one supervisor runs at a time.
+
+    Uses a lock file. Returns True if we acquired the lock, False if
+    another supervisor is already running.
+    """
+    from .runtime import get_runtime_paths
+    paths = get_runtime_paths()
+    try:
+        paths.base_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+
+    if paths.supervisor_lock.exists():
+        if is_supervisor_running():
+            return False
+        try:
+            paths.supervisor_lock.unlink()
+        except OSError:
+            return False
+
+    try:
+        paths.supervisor_lock.write_text(str(os.getpid()))
+        return True
+    except OSError:
+        return False
+
+
+def release_supervisor_lock() -> None:
+    """Release the supervisor lock."""
+    from .runtime import get_runtime_paths
+    paths = get_runtime_paths()
+    try:
+        paths.supervisor_lock.unlink(missing_ok=True)
+    except OSError:
+        pass

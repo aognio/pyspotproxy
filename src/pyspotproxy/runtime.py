@@ -5,7 +5,9 @@ Provides per-user runtime directories using XDG_RUNTIME_DIR with safe fallback.
 
 import json
 import os
+from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import NamedTuple
 
@@ -17,6 +19,8 @@ class RuntimePaths(NamedTuple):
     redsocks_pid: Path
     tunnel_pid: Path
     tunnel_meta: Path
+    supervisor_pid: Path
+    supervisor_lock: Path
 
 
 class RuntimeError(Exception):
@@ -164,6 +168,8 @@ def get_runtime_paths(env: dict[str, str] | None = None) -> RuntimePaths:
         redsocks_pid=runtime_dir / "redsocks.pid",
         tunnel_pid=runtime_dir / "tunnel.pid",
         tunnel_meta=runtime_dir / "tunnel.json",
+        supervisor_pid=runtime_dir / "supervisor.pid",
+        supervisor_lock=runtime_dir / "supervisor.lock",
     )
 
 
@@ -243,3 +249,69 @@ def clear_tunnel_metadata() -> None:
         paths.tunnel_meta.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+class OperationalState(Enum):
+    """Overall SpotProxy operational state."""
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+    STOPPED = "stopped"
+
+
+class ComponentState(Enum):
+    """State of an individual component."""
+    HEALTHY = "healthy"
+    FAILED = "failed"
+    MISSING = "missing"
+    DEGRADED = "degraded"
+
+
+@dataclass(frozen=True)
+class VmState:
+    """State of the Spot VM component."""
+    exists: bool = False
+    running: bool = False
+    public_ip: str | None = None
+    preempted: bool = False
+    state: ComponentState = ComponentState.MISSING
+
+
+@dataclass(frozen=True)
+class TunnelComponentState:
+    """State of the SOCKS tunnel component."""
+    running: bool = False
+    owned_by_spotproxy: bool = False
+    pid: int | None = None
+    target_ip: str | None = None
+    healthy: bool = False
+    state: ComponentState = ComponentState.MISSING
+
+
+@dataclass(frozen=True)
+class RedsocksComponentState:
+    """State of the redsocks component."""
+    running: bool = False
+    listening: bool = False
+    state: ComponentState = ComponentState.MISSING
+
+
+@dataclass(frozen=True)
+class RoutingComponentState:
+    """State of the routing (nftables) component."""
+    active: bool = False
+    users_configured: int = 0
+    users_runtime: int = 0
+    state: ComponentState = ComponentState.MISSING
+
+
+@dataclass(frozen=True)
+class SystemState:
+    """Complete system state snapshot."""
+    operational: OperationalState
+    supervisor_pid: int | None = None
+    supervisor_running: bool = False
+    vm: VmState = field(default_factory=VmState)
+    tunnel: TunnelComponentState = field(default_factory=TunnelComponentState)
+    redsocks: RedsocksComponentState = field(default_factory=RedsocksComponentState)
+    routing: RoutingComponentState = field(default_factory=RoutingComponentState)
+    routing_enabled: bool = False
