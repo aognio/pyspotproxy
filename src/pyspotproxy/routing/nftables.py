@@ -59,10 +59,8 @@ class NftablesRouter:
     def table_exists(self) -> bool:
         """Check if the SpotProxy table exists."""
         try:
-            self._run(["list", "table", "ip", self.TABLE_NAME], check=False)
-            return True
-        except subprocess.CalledProcessError:
-            return False
+            result = self._run(["list", "table", "ip", self.TABLE_NAME], check=False)
+            return result.returncode == 0
         except subprocess.TimeoutExpired:
             return False
 
@@ -71,13 +69,11 @@ class NftablesRouter:
         if not self.table_exists():
             return False
         try:
-            self._run(
+            result = self._run(
                 ["list", "set", "ip", self.TABLE_NAME, self.SET_NAME],
                 check=False,
             )
-            return True
-        except subprocess.CalledProcessError:
-            return False
+            return result.returncode == 0
         except subprocess.TimeoutExpired:
             return False
 

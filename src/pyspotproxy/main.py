@@ -334,19 +334,39 @@ def route_disable(
     config_editor: ConfigEditor,
     console: CLIConsole,
 ) -> None:
-    """Disable routing."""
+    """Disable routing.
+    
+    Removes nftables rules and stops pyspotproxy-owned redsocks.
+    Does NOT modify persistent config or affect unrelated processes.
+    Idempotent - safe to run when routing is already disabled.
+    """
     router = NftablesRouter()
     redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
 
-    console.info("Removing nftables rules...")
-    router.disable()
-    console.success("nftables rules removed")
+    if not router.is_active() and not redsocks.is_listening():
+        console.print()
+        sym = console._symbols["inactive"]
+        console.print(f"{sym} SpotProxy routing already disabled")
+        console.print()
+        return
 
-    console.info("Stopping redsocks...")
-    redsocks.stop()
-    console.success("Redsocks stopped")
+    if router.is_active():
+        console.info("Removing nftables routing...")
+        router.disable()
+        console.success("Routing rules removed")
+    else:
+        console.info("No routing rules to remove")
 
-    console.success("Routing disabled")
+    if redsocks.is_listening():
+        console.info("Stopping redsocks...")
+        redsocks.stop()
+        console.success("Redsocks stopped")
+    else:
+        console.info("No redsocks to stop")
+
+    console.print()
+    sym = console._symbols["inactive"]
+    console.print(f"{sym} SpotProxy routing disabled")
 
 
 def route_add(
@@ -659,6 +679,11 @@ def parse_args() -> argparse.Namespace:
         help="Disable routing",
     )
 
+    route_subparsers.add_parser(
+        "status",
+        help="Show routing state",
+    )
+
     route_add_parser = route_subparsers.add_parser(
         "add",
         help="Add users to routing",
@@ -706,12 +731,47 @@ def parse_args() -> argparse.Namespace:
         help="Repair fixable issues",
     )
 
+    help_parser = subparsers.add_parser(
+        "help",
+        help="Show help for commands",
+    )
+    help_subparsers = help_parser.add_subparsers(
+        dest="help_command",
+        required=False,
+    )
+
+    help_route_parser = help_subparsers.add_parser(
+        "route",
+        help="Show route help",
+    )
+    help_route_subparsers = help_route_parser.add_subparsers(
+        dest="help_route_command",
+        required=False,
+    )
+    help_route_subparsers.add_parser("enable", help="Show route enable help")
+    help_route_subparsers.add_parser("disable", help="Show route disable help")
+    help_route_subparsers.add_parser("status", help="Show route status help")
+    help_route_subparsers.add_parser("add", help="Show route add help")
+    help_route_subparsers.add_parser("remove", help="Show route remove help")
+
+    help_doctor_parser = help_subparsers.add_parser(
+        "doctor",
+        help="Show doctor help",
+    )
+    help_doctor_subparsers = help_doctor_parser.add_subparsers(
+        dest="help_doctor_command",
+        required=False,
+    )
+    help_doctor_subparsers.add_parser("diagnose", help="Show doctor diagnose help")
+    help_doctor_subparsers.add_parser("fix", help="Show doctor fix help")
+
     return parser.parse_args()
 
 
 def main() -> None:
     from . import __version__
     from .cli.parser import _preparse_presentation_args, print_version
+    from .cli.help import show_help
 
     if "--version" in sys.argv:
         print_version(__version__)
@@ -720,33 +780,8 @@ def main() -> None:
     args = parse_args()
 
     if args.command is None:
-        from .cli.parser import _preparse_presentation_args
         style, monochrome = _preparse_presentation_args()
-        console = CLIConsole(style=style, monochrome=monochrome, animations=False)
-        console.print()
-        console.print(f"[bold]pyspotproxy[/bold]")
-        console.print()
-        console.print("  Disposable cloud proxy orchestration")
-        console.print()
-        console.print("[secondary]Usage[/secondary]")
-        console.print("  pyspotproxy \\[options] COMMAND")
-        console.print()
-        console.print("[secondary]Commands[/secondary]")
-        console.print(f"  {'provision':<14}[secondary]Create and configure the Spot VM[/secondary]")
-        console.print(f"  {'status':<14}[secondary]Show current SpotProxy status[/secondary]")
-        console.print(f"  {'monitor':<14}[secondary]Continuously monitor the Spot VM[/secondary]")
-        console.print(f"  {'proxy-check':<14}[secondary]Verify traffic through the SOCKS proxy[/secondary]")
-        console.print(f"  {'route':<14}[secondary]Manage transparent routing[/secondary]")
-        console.print(f"  {'doctor':<14}[secondary]Diagnose and repair prerequisites[/secondary]")
-        console.print(f"  {'destroy':<14}[secondary]Destroy the Spot VM[/secondary]")
-        console.print()
-        console.print("[secondary]Options[/secondary]")
-        console.print(f"  {'--config PATH':<22}[secondary]Configuration file[/secondary]")
-        console.print(f"  {'--cli-style':<22}[secondary]Terminal symbol style[/secondary]")
-        console.print(f"  {'--monochrome':<22}[secondary]Disable colors[/secondary]")
-        console.print(f"  {'--version':<22}[secondary]Show version[/secondary]")
-        console.print(f"  {'-h, --help':<22}[secondary]Show help[/secondary]")
-        console.print()
+        show_help([], style=style, monochrome=monochrome)
         sys.exit(0)
 
     config = Config.from_file(args.config)
@@ -780,6 +815,23 @@ def main() -> None:
         case "proxy-check":
             proxy_check(compute, config, console)
 
+        case "help":
+            if args.help_command is None:
+                show_help([], style=cli_style, monochrome=monochrome)
+            elif args.help_command == "route":
+                if args.help_route_command is None:
+                    show_help(["route"], style=cli_style, monochrome=monochrome)
+                else:
+                    show_help(["route", args.help_route_command], style=cli_style, monochrome=monochrome)
+            elif args.help_command == "doctor":
+                if args.help_doctor_command is None:
+                    show_help(["doctor"], style=cli_style, monochrome=monochrome)
+                else:
+                    show_help(["doctor", args.help_doctor_command], style=cli_style, monochrome=monochrome)
+            else:
+                show_help([args.help_command], style=cli_style, monochrome=monochrome)
+            sys.exit(0)
+
         case "route":
             if args.route_command is None:
                 route_show(config, config_editor, console)
@@ -790,6 +842,9 @@ def main() -> None:
 
                     case "disable":
                         route_disable(config, config_editor, console)
+
+                    case "status":
+                        route_show(config, config_editor, console)
 
                     case "add":
                         route_add(

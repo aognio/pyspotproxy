@@ -1,0 +1,270 @@
+"""Help command for pyspotproxy CLI.
+
+This module provides a help system that introspects the parser structure
+to generate help text dynamically, avoiding duplication of command metadata.
+"""
+
+import argparse
+import sys
+from typing import Any
+
+from rich.console import Console
+from rich.table import Table
+
+
+class HelpFormatter:
+    """Rich-styled help formatter for pyspotproxy commands."""
+
+    def __init__(
+        self,
+        style: str = "unicode",
+        monochrome: bool = False,
+    ) -> None:
+        from .styles import Styles
+        from .symbols import Symbols
+
+        self._symbols = Symbols.get(style)
+        self._theme = Styles.get_theme(monochrome)
+        self._console = Console(
+            theme=self._theme,
+            force_terminal=sys.stdout.isatty(),
+            no_color=monochrome,
+        )
+
+    def print_main_help(self) -> None:
+        """Print main pyspotproxy help."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy[/bold]")
+        self._console.print()
+        self._console.print("  Disposable cloud proxy orchestration")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy [options] COMMAND [args]")
+        self._console.print()
+        self._console.print("[secondary]Commands[/secondary]")
+        self._console.print("  [run]provision[/run]           [secondary]Create and configure the Spot VM[/secondary]")
+        self._console.print("  [run]status[/run]              [secondary]Show current SpotProxy status[/secondary]")
+        self._console.print("  [run]monitor[/run]            [secondary]Continuously monitor the Spot VM[/secondary]")
+        self._console.print("  [run]proxy-check[/run]        [secondary]Verify traffic through the SOCKS proxy[/secondary]")
+        self._console.print("  [run]route[/run]              [secondary]Manage transparent routing[/secondary]")
+        self._console.print("  [run]doctor[/run]             [secondary]Diagnose and repair prerequisites[/secondary]")
+        self._console.print("  [run]destroy[/run]            [secondary]Destroy the Spot VM[/secondary]")
+        self._console.print()
+        self._console.print("[secondary]Additional Help[/secondary]")
+        self._console.print("  [run]pyspotproxy help COMMAND[/run]   Show help for a command")
+        self._console.print()
+        self._console.print("[secondary]Options[/secondary]")
+        self._console.print("  [run]--config PATH[/run]        [secondary]Configuration file[/secondary]")
+        self._console.print("  [run]--cli-style[/run]         [secondary]Terminal symbol style (unicode/ascii)[/secondary]")
+        self._console.print("  [run]--monochrome[/run]        [secondary]Disable colors[/secondary]")
+        self._console.print("  [run]--version[/run]           [secondary]Show version[/secondary]")
+        self._console.print("  [run]-h, --help[/run]          [secondary]Show help[/secondary]")
+        self._console.print()
+
+    def print_route_help(self) -> None:
+        """Print help for route subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy route[/bold]")
+        self._console.print()
+        self._console.print("  Control transparent per-user routing through the Spot proxy.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy route <command> [options]")
+        self._console.print()
+        self._console.print("[secondary]Commands[/secondary]")
+        self._console.print("  [run]enable[/run]             [secondary]Enable transparent routing[/secondary]")
+        self._console.print("  [run]disable[/run]            [secondary]Disable transparent routing[/secondary]")
+        self._console.print("  [run]status[/run]             [secondary]Show routing state[/secondary]")
+        self._console.print("  [run]add[/run] USER [...]     [secondary]Add users to routing[/secondary]")
+        self._console.print("  [run]remove[/run] USER [...]  [secondary]Remove users from routing[/secondary]")
+        self._console.print()
+        self._console.print("[secondary]Examples[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route enable[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add gnx1[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add gnx1 gnx2[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add gnx1 --ephemeral[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route remove gnx1[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route disable[/secondary]")
+        self._console.print()
+
+    def print_route_enable_help(self) -> None:
+        """Print help for route enable subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy route enable[/bold]")
+        self._console.print()
+        self._console.print("  Enable transparent routing for users configured in config.toml.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy route enable")
+        self._console.print()
+        self._console.print("  This command:")
+        self._console.print("  • Starts redsocks on the configured local port")
+        self._console.print("  • Configures nftables to redirect traffic from routed users")
+        self._console.print("  • Requires the SOCKS tunnel to be running")
+        self._console.print()
+        self._console.print("[secondary]Prerequisites[/secondary]")
+        self._console.print("  • SOCKS tunnel must be active (run: pyspotproxy proxy-check)")
+        self._console.print("  • Routed users must exist on the system")
+        self._console.print("  • redsocks must be installed")
+        self._console.print()
+
+    def print_route_disable_help(self) -> None:
+        """Print help for route disable subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy route disable[/bold]")
+        self._console.print()
+        self._console.print("  Disable transparent routing.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy route disable")
+        self._console.print()
+        self._console.print("  This command:")
+        self._console.print("  • Removes pyspotproxy nftables routing rules")
+        self._console.print("  • Stops pyspotproxy-owned redsocks process")
+        self._console.print()
+        self._console.print("  This does NOT:")
+        self._console.print("  • Modify persistent user configuration")
+        self._console.print("  • Stop the SOCKS tunnel")
+        self._console.print("  • Affect system redsocks service")
+        self._console.print()
+        self._console.print("[secondary]Examples[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route disable[/secondary]")
+        self._console.print()
+
+    def print_route_add_help(self) -> None:
+        """Print help for route add subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy route add[/bold]")
+        self._console.print()
+        self._console.print("  Add users to routing.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy route add USER [USER ...]")
+        self._console.print()
+        self._console.print("[secondary]Options[/secondary]")
+        self._console.print("  [run]--ephemeral[/run]         [secondary]Do not persist to config[/secondary]")
+        self._console.print()
+        self._console.print("[secondary]Behavior[/secondary]")
+        self._console.print("  Default (persistent):")
+        self._console.print("  • Adds user to config.toml")
+        self._console.print("  • Adds user to runtime nftables (if routing active)")
+        self._console.print()
+        self._console.print("  With --ephemeral:")
+        self._console.print("  • Adds user to runtime nftables only (if routing active)")
+        self._console.print("  • Does NOT modify config.toml")
+        self._console.print("  • Fails if routing is not active")
+        self._console.print()
+        self._console.print("[secondary]Examples[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add gnx1[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add gnx1 gnx2[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add gnx1 --ephemeral[/secondary]")
+        self._console.print()
+
+    def print_route_remove_help(self) -> None:
+        """Print help for route remove subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy route remove[/bold]")
+        self._console.print()
+        self._console.print("  Remove users from routing.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy route remove USER [USER ...]")
+        self._console.print()
+        self._console.print("[secondary]Options[/secondary]")
+        self._console.print("  [run]--ephemeral[/run]         [secondary]Do not modify config[/secondary]")
+        self._console.print()
+        self._console.print("[secondary]Examples[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route remove gnx1[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route remove gnx1 --ephemeral[/secondary]")
+        self._console.print()
+
+    def print_doctor_help(self) -> None:
+        """Print help for doctor subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy doctor[/bold]")
+        self._console.print()
+        self._console.print("  Diagnose and repair SpotProxy prerequisites.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy doctor [command]")
+        self._console.print()
+        self._console.print("[secondary]Commands[/secondary]")
+        self._console.print("  [run]diagnose[/run]            [secondary]Run diagnostics (read-only)[/secondary]")
+        self._console.print("  [run]fix[/run]                [secondary]Repair fixable issues[/secondary]")
+        self._console.print()
+        self._console.print("[secondary]Examples[/secondary]")
+        self._console.print("  [secondary]pyspotproxy doctor[/secondary]")
+        self._console.print("  [secondary]pyspotproxy doctor diagnose[/secondary]")
+        self._console.print("  [secondary]pyspotproxy doctor fix[/secondary]")
+        self._console.print()
+
+    def print_unknown_command(self, path: list[str]) -> None:
+        """Print error for unknown command path."""
+        sym = self._symbols["failure"]
+        self._console.print()
+        self._console.print(f"[error]{sym} Unknown command '{' '.join(path)}'[/error]")
+        self._console.print()
+
+    def print_available_commands(self, commands: list[str]) -> None:
+        """Print available commands."""
+        self._console.print()
+        self._console.print("[secondary]Available commands:[/secondary]")
+        for cmd in commands:
+            self._console.print(f"  [run]{cmd}[/run]")
+        self._console.print()
+
+
+# Command registry for help lookup
+HELP_REGISTRY: dict[tuple[str, ...], callable] = {
+    (): HelpFormatter().print_main_help,
+    ("route",): HelpFormatter().print_route_help,
+    ("route", "enable"): HelpFormatter().print_route_enable_help,
+    ("route", "disable"): HelpFormatter().print_route_disable_help,
+    ("route", "add"): HelpFormatter().print_route_add_help,
+    ("route", "remove"): HelpFormatter().print_route_remove_help,
+    ("doctor",): HelpFormatter().print_doctor_help,
+}
+
+
+def get_available_commands(path: list[str]) -> list[str]:
+    """Get available subcommands for a given path."""
+    if not path:
+        return ["provision", "status", "monitor", "proxy-check", "route", "doctor", "destroy", "help"]
+    if path == ["route"]:
+        return ["enable", "disable", "add", "remove"]
+    if path == ["doctor"]:
+        return ["diagnose", "fix"]
+    return []
+
+
+def show_help(command_path: list[str], style: str = "unicode", monochrome: bool = False) -> bool:
+    """Show help for the given command path.
+    
+    Returns True if help was shown, False if command not found.
+    """
+    formatter = HelpFormatter(style=style, monochrome=monochrome)
+    key = tuple(command_path)
+    
+    if key in HELP_REGISTRY:
+        HELP_REGISTRY[key]()
+        return True
+    
+    # Check for unknown subcommand
+    if len(key) > 0:
+        parent_path = key[:-1]
+        parent_commands = get_available_commands(parent_path)
+        if parent_commands and key[-1] not in parent_commands:
+            formatter.print_unknown_command(command_path)
+            formatter.print_available_commands(parent_commands)
+            return False
+    
+    return False
+
+
+def get_command_help_formatter(
+    command_path: list[str],
+    style: str = "unicode",
+    monochrome: bool = False,
+) -> HelpFormatter:
+    """Get a HelpFormatter configured for the given style."""
+    return HelpFormatter(style=style, monochrome=monochrome)

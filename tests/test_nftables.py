@@ -260,6 +260,63 @@ class TestNftablesRouterAddUser:
                     router.add_user("testuser", ephemeral=True)
 
 
+class TestNftablesRouterTableExists:
+    """Tests for table_exists method."""
+
+    def test_returns_true_when_table_exists(self) -> None:
+        """Should return True when nft list table succeeds."""
+        router = NftablesRouter()
+
+        with patch.object(router, "_run") as mock_run:
+            mock_run.return_value = Mock(returncode=0, stdout="table ip pyspotproxy {")
+            assert router.table_exists() is True
+
+    def test_returns_false_when_table_not_found(self) -> None:
+        """Should return False when nft list table returns error."""
+        router = NftablesRouter()
+
+        with patch.object(router, "_run") as mock_run:
+            mock_run.return_value = Mock(returncode=1, stderr="Error: No such file or directory")
+            assert router.table_exists() is False
+
+    def test_returns_false_on_timeout(self) -> None:
+        """Should return False when nft times out."""
+        router = NftablesRouter()
+
+        with patch.object(router, "_run") as mock_run:
+            mock_run.side_effect = subprocess.TimeoutExpired("cmd", 10)
+            assert router.table_exists() is False
+
+
+class TestNftablesRouterSetExists:
+    """Tests for set_exists method."""
+
+    def test_returns_true_when_set_exists(self) -> None:
+        """Should return True when nft list set succeeds."""
+        router = NftablesRouter()
+
+        with patch.object(router, "table_exists", return_value=True):
+            with patch.object(router, "_run") as mock_run:
+                mock_run.return_value = Mock(returncode=0, stdout="set routed_users {")
+                assert router.set_exists() is True
+
+    def test_returns_false_when_table_not_exists(self) -> None:
+        """Should return False when table doesn't exist."""
+        router = NftablesRouter()
+
+        with patch.object(router, "table_exists", return_value=False):
+            assert router.set_exists() is False
+
+    def test_returns_false_when_set_not_found(self) -> None:
+        """Should return False when nft list set returns error."""
+        router = NftablesRouter()
+
+        with patch.object(router, "table_exists", return_value=True):
+            with patch.object(router, "_run") as mock_run:
+                mock_run.return_value = Mock(returncode=1, stderr="Error: No such file or directory")
+                assert router.set_exists() is False
+
+
 class TestNftablesRouterIsActive:
     """Tests for routing active check."""
 
