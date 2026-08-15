@@ -1,10 +1,10 @@
 [cloud.gcp]
-project = "project-26668933-7896-4413-aa5"
+project = "your-gcp-project-id"
 zone = "us-central1-a"
 region = "us-central1"
 
 [cloud.gcp.instance]
-name = "spotproxy-test"
+name = "spotproxy-vm"
 machine_type = "e2-micro"
 image_project = "ubuntu-os-cloud"
 image_family = "ubuntu-2404-lts-amd64"
@@ -13,9 +13,9 @@ disk_type = "pd-standard"
 spot = true
 
 [ssh]
-username = "gnrfan"
-private_key = "~/.ssh/id_rsa_proxy_client"
-public_key = "~/.ssh/id_rsa_proxy_client.pub"
+username = "your-username"
+private_key = "~/.ssh/your_private_key"
+public_key = "~/.ssh/your_private_key.pub"
 port = 22
 ready_timeout = 60
 retry_interval = 2
@@ -41,7 +41,7 @@ animations = true
 
 [routing]
 enabled = false
-users = ["gnrfan"]
+users = ["your-username"]
 ports = [80, 443]
 
 [routing.redsocks]

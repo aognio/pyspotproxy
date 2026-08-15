@@ -1,3 +1,6 @@
+# Local configuration (use config.toml.example as template)
+config.toml
+
 # Python-generated files
 __pycache__/
 *.py[oc]
