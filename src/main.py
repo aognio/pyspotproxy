@@ -6,13 +6,21 @@ config = Config.from_file("config.toml")
 compute = GCPCompute(config.cloud.gcp)
 
 instances = compute.list_instances()
-if instances:
-    print("Existing instances:")
 
-    for instance in instances:
-        print(instance)
+instance = next(
+    (
+        instance
+        for instance in instances
+        if instance.name == config.cloud.gcp.instance.name
+    ),
+    None,
+)
+
+if instance:
+    print("SpotProxy instance already exists:")
+    print(instance)
 else:
-    print("No existing instances found.")
+    print("No SpotProxy instance found.")
     print("Creating Spot instance...")
 
     instance = compute.create_instance()
