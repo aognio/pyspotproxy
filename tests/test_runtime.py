@@ -168,8 +168,6 @@ class TestGetRuntimePaths:
 
             assert isinstance(paths, RuntimePaths)
             assert paths.base_dir == Path(tmpdir) / "pyspotproxy"
-            assert paths.redsocks_config == paths.base_dir / "redsocks.conf"
-            assert paths.redsocks_pid == paths.base_dir / "redsocks.pid"
             assert paths.supervisor_log == paths.base_dir / "pyspotproxy.log"
 
 

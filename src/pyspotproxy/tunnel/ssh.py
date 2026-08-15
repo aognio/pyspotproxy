@@ -238,6 +238,23 @@ class ManagedTunnel:
     ) -> None:
         self._ssh_config = ssh_config
         self._config = tunnel_config
+        self._stderr_file: Path | None = None
+
+    def _read_stderr(self) -> str:
+        if self._stderr_file is None:
+            return ""
+        try:
+            return truncate_output(self._stderr_file.read_text())
+        except OSError:
+            return ""
+
+    def _clear_stderr(self) -> None:
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._stderr_file = None
 
     def _is_port_listening(self) -> bool:
         """Check if the SOCKS port is listening."""
@@ -387,25 +404,54 @@ class ManagedTunnel:
         )
         _logger.debug("Executing: %s", format_command(cmd))
 
+        stderr_fd, stderr_path = tempfile.mkstemp(suffix=".persistent-tunnel.stderr")
+        self._stderr_file = Path(stderr_path)
         try:
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=stderr_fd,
             )
+            os.close(stderr_fd)
         except Exception as e:
+            try:
+                os.close(stderr_fd)
+            except OSError:
+                pass
+            self._clear_stderr()
             raise TunnelError(f"Failed to start tunnel: {e}") from e
 
         time.sleep(0.5)
 
         if proc.poll() is not None:
-            _logger.debug("SSH tunnel exited immediately with code %s", proc.returncode)
-            raise TunnelError("Tunnel process exited immediately")
+            stderr = self._read_stderr()
+            _logger.debug(
+                "SSH tunnel exited immediately pid=%s exit_code=%s stderr=%s",
+                proc.pid,
+                proc.returncode,
+                stderr or "<empty>",
+            )
+            self._clear_stderr()
+            raise TunnelError(
+                f"Tunnel process exited immediately (exit code {proc.returncode}; "
+                f"stderr: {stderr or '<empty>'})"
+            )
 
         if not self._is_port_listening():
             proc.terminate()
-            _logger.debug("SSH tunnel PID %s did not open SOCKS listener", proc.pid)
-            raise TunnelError("Tunnel failed to start listening")
+            proc.wait(timeout=2)
+            stderr = self._read_stderr()
+            _logger.debug(
+                "SSH tunnel PID %s did not open SOCKS listener exit_code=%s stderr=%s",
+                proc.pid,
+                proc.returncode,
+                stderr or "<empty>",
+            )
+            self._clear_stderr()
+            raise TunnelError(
+                "Tunnel failed to start listening "
+                f"(exit code {proc.returncode}; stderr: {stderr or '<empty>'})"
+            )
 
         _logger.debug("Persistent SSH tunnel ready pid=%s", proc.pid)
 
@@ -425,6 +471,7 @@ class ManagedTunnel:
 
         if not info.running:
             clear_tunnel_metadata()
+            self._clear_stderr()
             return
 
         if not info.owned_by_spotproxy:
@@ -448,6 +495,7 @@ class ManagedTunnel:
             raise TunnelError(f"Cannot stop tunnel: permission denied for PID {info.pid}")
 
         clear_tunnel_metadata()
+        self._clear_stderr()
 
     def restart(self, host: str, public_ip: str) -> None:
         """Restart tunnel to the specified host."""

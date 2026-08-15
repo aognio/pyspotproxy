@@ -3,6 +3,8 @@
 import signal
 import time
 import threading
+import json
+import logging
 from unittest.mock import MagicMock, patch
 import pytest
 
@@ -91,6 +93,63 @@ class TestSupervisor:
 
                 assert not t.is_alive()
                 assert reconciler.reconcile_full.call_count <= 3
+
+    def test_startup_handshake_contains_process_and_log_context(self, mock_runtime_paths):
+        mock_config = MagicMock()
+        mock_config.monitoring.interval = 0
+        reconciler = MagicMock()
+        reconciler.reconcile_full.side_effect = lambda **kwargs: (
+            supervisor.stop() or MagicMock(success=True, message="healthy", elapsed=0.2)
+        )
+
+        read_fd, write_fd = __import__("os").pipe()
+        with patch("pyspotproxy.supervisor.Reconciler", return_value=reconciler):
+            with patch("pyspotproxy.runtime.get_runtime_paths", return_value=mock_runtime_paths):
+                supervisor = Supervisor(mock_config, interval=0, verbose=True)
+                supervisor.run(startup_fd=write_fd)
+        __import__("os").close(write_fd)
+        payload = json.loads(__import__("os").read(read_fd, 4096).decode())
+        __import__("os").close(read_fd)
+
+        assert payload["success"] is True
+        assert payload["pid"] == __import__("os").getpid()
+        assert payload["handshake"] == "ready"
+        assert payload["iteration"] == 1
+        assert payload["elapsed"] == 0.2
+        assert "pyspotproxy.log" in payload["log_path"]
+
+    def test_unexpected_reconciliation_exception_is_reported(self, mock_runtime_paths, caplog):
+        mock_config = MagicMock()
+        mock_config.monitoring.interval = 0
+        reconciler = MagicMock()
+        reconciler.reconcile_full.side_effect = lambda **kwargs: (
+            supervisor.stop() or (_ for _ in ()).throw(RuntimeError("unexpected provider error"))
+        )
+
+        with patch("pyspotproxy.supervisor.Reconciler", return_value=reconciler):
+            with patch("pyspotproxy.runtime.get_runtime_paths", return_value=mock_runtime_paths):
+                supervisor = Supervisor(mock_config, interval=0, verbose=True)
+                with caplog.at_level(logging.DEBUG, logger="pyspotproxy"):
+                    assert supervisor.run() == 1
+
+        assert "Unexpected reconciliation failure" in caplog.text
+        assert "RuntimeError" in caplog.text
+        assert "unexpected provider error" in caplog.text
+
+    def test_verbose_is_forwarded_to_reconciler(self, mock_runtime_paths):
+        mock_config = MagicMock()
+        mock_config.monitoring.interval = 0
+        reconciler = MagicMock()
+        reconciler.reconcile_full.side_effect = lambda **kwargs: (
+            supervisor.stop() or MagicMock(success=True, message="ok")
+        )
+
+        with patch("pyspotproxy.supervisor.Reconciler", return_value=reconciler) as factory:
+            with patch("pyspotproxy.runtime.get_runtime_paths", return_value=mock_runtime_paths):
+                supervisor = Supervisor(mock_config, interval=0, verbose=True)
+                supervisor.run()
+
+        factory.assert_called_once_with(mock_config, verbose=True)
 
 
 class TestConcurrency:

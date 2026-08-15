@@ -12,7 +12,13 @@ from .cli.parser import _preparse_presentation_args, SpotProxyArgumentParser
 from .cloud.gcp import GCPCompute
 from .config import Config
 from .config_editor import ConfigEditor
-from .diagnostics import configure_logging, disable_terminal_logging, get_log_path
+from .diagnostics import (
+    configure_logging,
+    disable_terminal_logging,
+    get_log_path,
+    log_exception,
+    log_process_context,
+)
 from .doctor import (
     CheckContext,
     Doctor,
@@ -24,6 +30,7 @@ from .proxy import ProxyChecker
 from .reconcile import ReconciliationError, Reconciler
 from .routing import NftablesRouter, RedsocksManager, RoutingStatus, UserStatus
 from .runtime import OperationalState, SystemState
+from .runtime import get_runtime_paths
 from .ssh import SSHProvisioner
 from .supervisor import (
     Supervisor,
@@ -102,6 +109,7 @@ def service_start(
     config: Config,
     console: CLIConsole,
     foreground: bool = False,
+    verbose: bool = False,
 ) -> None:
     """Start SpotProxy as a managed service.
 
@@ -111,22 +119,43 @@ def service_start(
         foreground: If True, run supervisor directly. If False, daemonize.
     """
     if is_supervisor_running():
+        logging.getLogger("pyspotproxy").debug(
+            "DECIDED supervisor already running; reusing existing process"
+        )
         console.success("SpotProxy is already running")
         console.print()
         service_status(config, console)
         return
 
     if not ensure_single_supervisor():
+        logging.getLogger("pyspotproxy").debug(
+            "DECIDED supervisor lock held; refusing duplicate supervisor"
+        )
         console.warning("Another supervisor process is starting")
         service_status(config, console)
         return
 
     console.print()
     console.operation("Starting SpotProxy...")
+    log = logging.getLogger("pyspotproxy")
+    log_process_context(
+        log,
+        foreground=foreground,
+        runtime_path=get_runtime_paths().base_dir,
+        log_path=get_log_path(),
+    )
+    log.debug(
+        "SUPERVISOR launch mode=%s startup_timeout=30s log=%s",
+        "foreground" if foreground else "background",
+        get_log_path(),
+    )
 
     if foreground:
         console.detail("Running in foreground mode")
-        exit_code = run_supervisor(config)
+        if verbose:
+            exit_code = run_supervisor(config, verbose=True)
+        else:
+            exit_code = run_supervisor(config)
         sys.exit(exit_code)
 
     read_fd, write_fd = os.pipe()
@@ -145,13 +174,35 @@ def service_start(
         os.close(devnull)
 
         try:
-            exit_code = run_supervisor(config, startup_fd=write_fd)
+            exit_code = run_supervisor(config, startup_fd=write_fd, verbose=verbose)
+        except Exception as exc:
+            log_exception(log, "Background supervisor failed before startup", exc)
+            failure = json.dumps(
+                {
+                    "success": False,
+                    "message": f"{type(exc).__name__}: {exc}",
+                    "pid": os.getpid(),
+                    "ppid": os.getppid(),
+                    "handshake": "failed",
+                    "log_path": str(get_log_path()),
+                }
+            )
+            try:
+                os.write(write_fd, (failure + "\n").encode())
+            except OSError:
+                pass
+            raise
         finally:
             os.close(write_fd)
             release_supervisor_lock()
         os._exit(exit_code)
 
     os.close(write_fd)
+    log.debug(
+        "SUPERVISOR spawned pid=%s handshake=waiting timeout=30s log=%s",
+        pid,
+        get_log_path(),
+    )
     exit_code = 1
     startup_message = "Supervisor did not report startup"
     ready, _, _ = select.select([read_fd], [], [], 30)
@@ -162,10 +213,30 @@ def service_start(
             startup = json.loads(line)
             exit_code = 0 if startup.get("success") else 1
             startup_message = startup.get("message", startup_message)
+            log.debug("SUPERVISOR handshake received payload=%s", startup)
+            console.detail(
+                "Supervisor PID %s; handshake=%s; timeout=30s; log=%s"
+                % (startup.get("pid", pid), startup.get("handshake", "unknown"), startup.get("log_path", get_log_path()))
+            )
         except json.JSONDecodeError:
             startup_message = line.strip() or startup_message
+            log.error("SUPERVISOR handshake invalid payload=%r", line)
     else:
         os.close(read_fd)
+        try:
+            os.kill(pid, 0)
+            child_state = "alive"
+        except OSError:
+            child_state = "dead"
+        log.error(
+            "SUPERVISOR handshake timeout=30s child_pid=%s child=%s log=%s",
+            pid,
+            child_state,
+            get_log_path(),
+        )
+        console.detail(
+            f"Supervisor PID {pid}; handshake=timeout; child={child_state}; log={get_log_path()}"
+        )
 
     if exit_code == 0:
         console.success("SpotProxy started")
@@ -211,14 +282,6 @@ def service_stop(config: Config, console: CLIConsole) -> None:
         console.success("Routing removed")
     except Exception as e:
         console.warning(f"Could not remove routing: {e}")
-
-    console.operation("Stopping redsocks...")
-    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
-    try:
-        redsocks.stop()
-        console.success("Redsocks stopped")
-    except Exception as e:
-        console.warning(f"Could not stop redsocks: {e}")
 
     console.operation("Stopping tunnel...")
     managed = ManagedTunnel(config.ssh, config.tunnel)
@@ -676,19 +739,24 @@ def route_enable(
             console.error("Start SOCKS tunnel first with: pyspotproxy tunnel start")
         sys.exit(1)
 
-    redsocks_started = False
-    console.info("Starting redsocks...")
+    console.info("Ensuring system redsocks.service...")
     try:
-        redsocks.start()
-        redsocks_started = True
+        configuration = redsocks.inspect_configuration()
+        if not configuration.matches:
+            console.error(f"Redsocks configuration mismatch in {configuration.path}")
+            for key, (expected, configured) in configuration.mismatches.items():
+                console.detail(f"  {key}: expected {expected}, configured {configured}")
+            console.print("[secondary]Run: pyspotproxy doctor fix[/secondary]")
+            sys.exit(1)
+        redsocks.ensure_service()
     except RedsocksError as e:
-        console.error("Could not start redsocks")
+        console.error("Could not ensure redsocks.service")
         for line in str(e).split("\n"):
             console.print(f"  {line}")
         sys.exit(1)
 
-    if not redsocks.is_listening():
-        console.error("Redsocks failed to start")
+    if not redsocks.is_healthy():
+        console.error("Redsocks service is not healthy")
         sys.exit(1)
     console.success("Redsocks listening")
 
@@ -698,17 +766,11 @@ def route_enable(
     except SubprocessTimeout as e:
         console.error("Failed to configure nftables")
         console.error(str(e))
-        if redsocks_started:
-            console.info("Cleaning up redsocks...")
-            redsocks.stop()
         sys.exit(1)
     except NftablesError as e:
         console.error("Failed to configure nftables")
         for line in str(e).split("\n"):
             console.print(f"  {line}")
-        if redsocks_started:
-            console.info("Cleaning up redsocks...")
-            redsocks.stop()
         sys.exit(1)
 
     console.success("Routing enabled")
@@ -723,14 +785,12 @@ def route_disable(
 ) -> None:
     """Disable routing.
     
-    Removes nftables rules and stops pyspotproxy-owned redsocks.
+    Removes nftables rules but leaves systemd-managed redsocks running.
     Does NOT modify persistent config or affect unrelated processes.
     Idempotent - safe to run when routing is already disabled.
     """
     router = NftablesRouter()
-    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
-
-    if not router.is_active() and not redsocks.is_listening():
+    if not router.is_active():
         console.print()
         sym = console._symbols["inactive"]
         console.print(f"{sym} SpotProxy routing already disabled")
@@ -743,13 +803,6 @@ def route_disable(
         console.success("Routing rules removed")
     else:
         console.info("No routing rules to remove")
-
-    if redsocks.is_listening():
-        console.info("Stopping redsocks...")
-        redsocks.stop()
-        console.success("Redsocks stopped")
-    else:
-        console.info("No redsocks to stop")
 
     console.print()
     sym = console._symbols["inactive"]
@@ -844,6 +897,7 @@ def route_remove(
 
 def _create_doctor_context(config: Config, vm_public_ip: str | None = None) -> CheckContext:
     """Create the doctor check context from config."""
+    router = NftablesRouter()
     return CheckContext(
         ssh_private_key=config.ssh.private_key,
         ssh_public_key=config.ssh.public_key,
@@ -853,10 +907,12 @@ def _create_doctor_context(config: Config, vm_public_ip: str | None = None) -> C
         redsocks_bind_port=config.routing.redsocks.bind_port,
         routing_users=config.routing.users,
         routing_ports=config.routing.ports,
-        redsocks_config_path="/run/pyspotproxy/redsocks.conf",
+        redsocks_config_path="/etc/redsocks.conf",
         vm_public_ip=vm_public_ip,
         ssh_username=config.ssh.username,
         ssh_port=config.ssh.port,
+        supervisor_running=is_supervisor_running(),
+        routing_active=router.is_active(),
     )
 
 
@@ -873,7 +929,10 @@ def _render_report(report: DoctorReport, console: CLIConsole) -> None:
         console.print()
         console.print(f"[bold]{category}[/bold]")
         for name, message, status, details in checks:
-            if status == DoctorCheckStatus.OK:
+            if status == DoctorCheckStatus.INFO:
+                sym = console._symbols["inactive"]
+                console.print(f"  {sym} {name}   {message}")
+            elif status == DoctorCheckStatus.OK:
                 sym = console._symbols["success"]
                 console.print(f"  {sym} {name}   {message}")
             elif status == DoctorCheckStatus.WARNING:
@@ -918,17 +977,22 @@ def doctor_diagnose(config: Config, console: CLIConsole) -> None:
 
     console.print()
     console.print(f"[bold]Result[/bold]")
-    if report.healthy:
-        console.success("All checks passed")
+    stopped = bool(
+        report.infos
+        and any("stopped" in check.message for check in report.infos)
+        and not report.errors
+    )
+    if report.errors:
+        console.error(f"{len(report.errors)} problem(s) found")
+    elif stopped:
+        console.info("SpotProxy stopped")
     else:
-        error_count = len(report.errors)
-        warning_count = len(report.warnings)
-        if error_count > 0:
-            console.error(f"{error_count} problem(s) found")
-        if warning_count > 0:
-            console.warning(f"{warning_count} warning(s)")
+        console.success("All checks passed")
+    if report.warnings:
+        console.warning(f"{len(report.warnings)} warning(s)")
+    if report.errors or report.warnings:
         console.print()
-        if report.fixable_issues:
+        if report.fixable_issues or report.fixable_warnings:
             console.print("[secondary]Run: pyspotproxy doctor fix[/secondary]")
 
 
@@ -937,7 +1001,7 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
 
     Doctor fix handles:
     - Missing packages (redsocks, nftables, openssh-client)
-    - System redsocks service conflicts
+    - System redsocks configuration and service state
     - Stale pyspotproxy runtime state
 
     For full service lifecycle, use: pyspotproxy start
@@ -954,7 +1018,7 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
     fixable_errors = report.fixable_issues
     fixable_warnings = report.fixable_warnings
     manual_issues = report.manual_issues
-    has_fixable = fixable_errors or fixable_warnings or doctor._has_system_redsocks_conflict()
+    has_fixable = fixable_errors or fixable_warnings
 
     if report.healthy and not has_fixable:
         console.success("No repairs needed")
@@ -990,14 +1054,9 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
             console.print(f"[secondary]stderr:[/secondary] {install_result.stderr[:200]}")
             sys.exit(1)
     else:
-        if doctor._has_system_redsocks_conflict():
-            console.print()
-            console.operation("Disabling system redsocks service...")
-            final_report, _, service_actions = doctor.fix()
-            for action in service_actions:
-                console.success(action)
-        else:
-            final_report, _, service_actions = doctor.fix()
+        final_report, _, service_actions = doctor.fix()
+        for action in service_actions:
+            console.success(action)
 
     compute = GCPCompute(config.cloud.gcp)
     vm_public_ip = _get_vm_public_ip(compute, config)
@@ -1294,6 +1353,28 @@ def main() -> None:
     log.debug("Loading configuration: %s", args.config)
     config = Config.from_file(args.config)
     log.debug("Validating configuration")
+    log.debug(
+        "CONFIG instance=%s project=%s zone=%s users=%s ports=%s tunnel=%s:%s redsocks=%s:%s interval=%ss ssh_user=%s ssh_port=%s key=%s",
+        config.cloud.gcp.instance.name,
+        config.cloud.gcp.project,
+        config.cloud.gcp.zone,
+        list(config.routing.users),
+        list(config.routing.ports),
+        config.tunnel.bind_host,
+        config.tunnel.bind_port,
+        config.routing.redsocks.bind_host,
+        config.routing.redsocks.bind_port,
+        config.monitoring.interval,
+        config.ssh.username,
+        config.ssh.port,
+        config.ssh.private_key,
+    )
+    log_process_context(
+        log,
+        foreground=getattr(args, "foreground", False),
+        runtime_path=get_runtime_paths().base_dir,
+        log_path=get_log_path(),
+    )
 
     cli_style = args.cli_style or config.cli.style
     monochrome = args.monochrome or config.cli.monochrome
@@ -1320,7 +1401,7 @@ def main() -> None:
             service_status(config, console)
 
         case "start":
-            service_start(config, console, foreground=args.foreground)
+            service_start(config, console, foreground=args.foreground, verbose=args.verbose)
 
         case "stop":
             service_stop(config, console)

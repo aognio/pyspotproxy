@@ -1,4 +1,5 @@
 import logging
+import time
 
 from google.api_core.exceptions import NotFound
 from google.cloud import compute_v1
@@ -107,6 +108,7 @@ class GCPCompute:
             scheduling=self._build_scheduling(),
         )
 
+        started = time.monotonic()
         operation = self._instances.insert(
             project=self.config.project,
             zone=self.config.zone,
@@ -114,7 +116,11 @@ class GCPCompute:
         )
 
         operation.result()
-        _logger.debug("GCP instance creation operation completed for %s", cfg.name)
+        _logger.debug(
+            "GCP instance creation operation completed for %s latency=%.3fs",
+            cfg.name,
+            time.monotonic() - started,
+        )
 
         instance = self.get_instance(cfg.name)
 

@@ -23,7 +23,9 @@ import select
 from threading import Event
 
 from .config import Config
+from .diagnostics import get_log_path, log_exception, log_process_context
 from .reconcile import ReconciliationError, Reconciler
+from .runtime import get_runtime_paths
 
 
 _logger = logging.getLogger(__name__)
@@ -43,14 +45,17 @@ class Supervisor:
         self,
         config: Config,
         interval: int | None = None,
+        verbose: bool = False,
     ) -> None:
         self._config = config
         self._interval = config.monitoring.interval if interval is None else interval
-        self._reconciler = Reconciler(config)
+        self._verbose = verbose
+        self._reconciler = Reconciler(config, verbose=verbose)
         self._running = Event()
         self._stop_event = Event()
         self._started = Event()
         self._exit_code = 0
+        self._last_health: str | None = None
 
     def run(self, console=None, startup_fd: int | None = None) -> int:
         """Run the supervisor loop.
@@ -66,7 +71,18 @@ class Supervisor:
         self._started.set()
 
         _logger.info("Supervisor starting, interval=%ds", self._interval)
-        _logger.debug("Supervisor started pid=%s", os.getpid())
+        log_process_context(
+            _logger,
+            foreground=startup_fd is None,
+            runtime_path=get_runtime_paths().base_dir,
+            log_path=get_log_path(),
+        )
+        _logger.debug(
+            "Supervisor started pid=%s verbose=%s startup_handshake=%s",
+            os.getpid(),
+            self._verbose,
+            startup_fd is not None,
+        )
         self._write_pid()
 
         if console:
@@ -80,17 +96,47 @@ class Supervisor:
 
                 try:
                     result = self._reconciler.reconcile_full(enable_routing=True)
-                    self._notify_startup(startup_fd, result.success, result.message)
+                    health = "HEALTHY" if result.success else "DEGRADED"
+                    if self._last_health and self._last_health != health:
+                        _logger.debug(
+                            "STATE %s -> %s", self._last_health, health
+                        )
+                    self._last_health = health
+                    _logger.debug(
+                        "Reconciliation result changed=%s healthy=%s components=%s elapsed=%s",
+                        getattr(result, "changed", 0),
+                        result.success,
+                        getattr(result, "components", {}),
+                        getattr(result, "elapsed", None),
+                    )
+                    self._notify_startup(
+                        startup_fd,
+                        result.success,
+                        result.message,
+                        iteration=iteration,
+                        elapsed=getattr(result, "elapsed", None),
+                    )
                     if console:
                         if result.success:
                             console.detail(f"[{iteration}] OK: {result.message}")
                         else:
                             console.detail(f"[{iteration}] DEGRADED: {result.message}")
                 except ReconciliationError as e:
-                    _logger.warning("Reconciliation failed: %s", e)
-                    self._notify_startup(startup_fd, False, str(e))
+                    log_exception(_logger, "Reconciliation failed", e)
+                    self._notify_startup(
+                        startup_fd, False, str(e), iteration=iteration
+                    )
                     if console:
                         console.detail(f"[{iteration}] ERROR: {e}")
+                    self._exit_code = 1
+                except Exception as e:
+                    log_exception(_logger, "Unexpected reconciliation failure", e)
+                    self._notify_startup(
+                        startup_fd,
+                        False,
+                        f"{type(e).__name__}: {e}",
+                        iteration=iteration,
+                    )
                     self._exit_code = 1
 
                 startup_fd = None
@@ -113,10 +159,24 @@ class Supervisor:
         startup_fd: int | None,
         success: bool,
         message: str,
+        *,
+        iteration: int,
+        elapsed: float | None = None,
     ) -> None:
         if startup_fd is None:
             return
-        payload = json.dumps({"success": success, "message": message})
+        payload = json.dumps(
+            {
+                "success": success,
+                "message": message,
+                "pid": os.getpid(),
+                "ppid": os.getppid(),
+                "iteration": iteration,
+                "log_path": str(get_log_path()),
+                "handshake": "ready" if success else "degraded",
+                "elapsed": elapsed if isinstance(elapsed, (int, float)) else None,
+            }
+        )
         try:
             os.write(startup_fd, (payload + "\n").encode())
         except OSError:
@@ -159,6 +219,7 @@ def run_supervisor(
     config: Config,
     interval: int | None = None,
     startup_fd: int | None = None,
+    verbose: bool = False,
 ) -> int:
     """Run the supervisor directly (foreground mode).
 
@@ -173,7 +234,7 @@ def run_supervisor(
     Returns:
         Exit code (0 = clean shutdown, non-zero = error)
     """
-    supervisor = Supervisor(config, interval)
+    supervisor = Supervisor(config, interval, verbose=verbose)
 
     def sigterm_handler(signum, frame):
         _logger.info("Received SIGTERM, stopping supervisor...")

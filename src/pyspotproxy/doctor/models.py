@@ -6,6 +6,7 @@ from enum import Enum
 
 class DoctorCheckStatus(Enum):
     """Status of an individual diagnostic check."""
+    INFO = "info"
     OK = "ok"
     WARNING = "warning"
     ERROR = "error"
@@ -23,7 +24,11 @@ class DoctorCheck:
 
     def is_healthy(self) -> bool:
         """Returns True if the check passed or is just a warning."""
-        return self.status in (DoctorCheckStatus.OK, DoctorCheckStatus.WARNING)
+        return self.status in (
+            DoctorCheckStatus.INFO,
+            DoctorCheckStatus.OK,
+            DoctorCheckStatus.WARNING,
+        )
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,11 @@ class DoctorReport:
     def warnings(self) -> tuple[DoctorCheck, ...]:
         """Returns all checks that have WARNING status."""
         return tuple(c for c in self.checks if c.status == DoctorCheckStatus.WARNING)
+
+    @property
+    def infos(self) -> tuple[DoctorCheck, ...]:
+        """Return informational, non-failure findings."""
+        return tuple(c for c in self.checks if c.status == DoctorCheckStatus.INFO)
 
     @property
     def fixable_issues(self) -> tuple[DoctorCheck, ...]:
@@ -80,6 +90,11 @@ class DoctorReport:
     def warning_count(self) -> int:
         """Number of WARNING checks."""
         return len(self.warnings)
+
+    @property
+    def info_count(self) -> int:
+        """Number of INFO checks."""
+        return len(self.infos)
 
 
 class PackageManager(Enum):

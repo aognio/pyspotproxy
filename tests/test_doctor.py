@@ -1,6 +1,7 @@
 """Tests for the doctor module."""
 
 import platform
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch, Mock
 
@@ -28,6 +29,7 @@ from pyspotproxy.doctor import (
     ListenerDiagnosis,
     ListenerKind,
     SystemdServiceInfo,
+    SystemdChecker,
 )
 
 
@@ -562,7 +564,7 @@ class TestSOCKSPortCheck:
                 routing_ports=(80, 443),
             ))
             assert result.status == DoctorCheckStatus.OK
-            assert "available" in result.message
+            assert "free" in result.message
 
     def test_port_with_ssh_tunnel(self) -> None:
         """Port occupied by SSH tunnel should return OK."""
@@ -666,6 +668,20 @@ class TestSOCKSPortCheck:
             assert result.status == DoctorCheckStatus.WARNING
             assert "elevated privileges" in result.message
 
+    def test_free_port_is_not_called_available(self, sample_context) -> None:
+        check = SOCKSPortCheck()
+        diagnosis = ListenerDiagnosis(
+            present=False,
+            kind=ListenerKind.FREE,
+            listener=None,
+        )
+        with patch("pyspotproxy.doctor.checks.SOCKSTunnelDiagnoser") as diagnoser:
+            diagnoser.return_value.diagnose.return_value = diagnosis
+            result = check.run(sample_context)
+        assert result.status == DoctorCheckStatus.OK
+        assert "free" in result.message
+        assert "available" not in result.message
+
 
 class TestRedsocksPortCheck:
     """Tests for RedsocksPortCheck."""
@@ -692,10 +708,10 @@ class TestRedsocksPortCheck:
                 routing_ports=(80, 443),
             ))
             assert result.status == DoctorCheckStatus.OK
-            assert "available" in result.message
+            assert "free" in result.message
 
     def test_system_redsocks_conflict(self) -> None:
-        """System redsocks conflict should be a warning."""
+        """A correctly configured system redsocks service is healthy."""
         check = RedsocksPortCheck()
         mock_diagnoser = Mock()
         mock_diagnoser.diagnose.return_value = RedsocksDiagnosis(
@@ -726,10 +742,29 @@ class TestRedsocksPortCheck:
                 routing_users=(),
                 routing_ports=(80, 443),
             ))
-            assert result.status == DoctorCheckStatus.WARNING
-            assert result.fixable
-            assert "System redsocks" in result.message
+            assert result.status == DoctorCheckStatus.OK
+            assert not result.fixable
+            assert "listening" in result.message
             assert len(result.details) > 0
+
+    def test_active_system_service_is_reported_even_when_port_is_free(self, sample_context) -> None:
+        check = RedsocksPortCheck()
+        mock_diagnoser = Mock()
+        mock_diagnoser.diagnose.return_value = RedsocksDiagnosis(
+            state=RedsocksState.FREE,
+            listener=None,
+            systemd_service=SystemdServiceInfo(
+                name="redsocks",
+                is_installed=True,
+                is_active=True,
+                is_enabled=True,
+            ),
+        )
+        with patch("pyspotproxy.doctor.checks.RedsocksDiagnoser", return_value=mock_diagnoser):
+            result = check.run(sample_context)
+        assert result.status == DoctorCheckStatus.WARNING
+        assert "listener absent" in result.message
+        assert "active" in result.message
 
     def test_system_redsocks_with_config_path(self) -> None:
         """System redsocks with /etc/redsocks.conf should be detected."""
@@ -766,8 +801,8 @@ class TestRedsocksPortCheck:
                 routing_users=(),
                 routing_ports=(80, 443),
             ))
-            assert result.status == DoctorCheckStatus.WARNING
-            assert result.fixable
+            assert result.status == DoctorCheckStatus.OK
+            assert not result.fixable
             assert "Service" in " ".join(result.details)
             assert "systemd" in " ".join(result.details).lower() or "service" in " ".join(result.details).lower()
 
@@ -802,3 +837,33 @@ class TestRedsocksPortCheck:
             assert result.status == DoctorCheckStatus.ERROR
             assert not result.fixable
             assert "unrelated process" in result.message
+
+
+def test_tunnel_state_uses_supervisor_and_routing_context(sample_context) -> None:
+    from pyspotproxy.doctor.checks import ManagedTunnelHealthCheck
+
+    info = MagicMock(running=False)
+    with patch("pyspotproxy.tunnel.ssh.ManagedTunnel.status", return_value=info):
+        stopped = ManagedTunnelHealthCheck().run(sample_context)
+        degraded = ManagedTunnelHealthCheck().run(
+            sample_context.__class__(**{
+                **sample_context.__dict__,
+                "supervisor_running": True,
+            })
+        )
+    assert stopped.status == DoctorCheckStatus.INFO
+    assert "stopped" in stopped.message
+    assert degraded.status == DoctorCheckStatus.ERROR
+    assert "not running" in degraded.message
+
+
+def test_systemd_disable_uses_stop_then_disable() -> None:
+    privileger = Mock()
+    privileger.run.side_effect = [
+        subprocess.CompletedProcess([], 0, "", ""),
+        subprocess.CompletedProcess([], 0, "", ""),
+    ]
+    result = SystemdChecker(privileger).disable_service("redsocks")
+    assert result.returncode == 0
+    assert privileger.run.call_args_list[0].args[0] == ["systemctl", "stop", "redsocks"]
+    assert privileger.run.call_args_list[1].args[0] == ["systemctl", "disable", "redsocks"]

@@ -1,5 +1,6 @@
 import re
 import logging
+import time
 from dataclasses import dataclass
 
 import requests
@@ -43,6 +44,7 @@ class ProxyChecker:
         )
         _logger.debug("Checking proxy through %s", proxy_url)
         _logger.debug("Check URL: %s expected_exit_ip=%s", self._proxy_config.check_url, expected_public_ip)
+        started = time.monotonic()
 
         try:
             response = requests.get(
@@ -52,7 +54,12 @@ class ProxyChecker:
             )
             response.raise_for_status()
             observed_ip = response.text.strip()
-            _logger.debug("Proxy response observed_exit_ip=%s", observed_ip)
+            _logger.debug(
+                "Proxy response status=%s observed_exit_ip=%s latency=%.3fs",
+                response.status_code,
+                observed_ip,
+                time.monotonic() - started,
+            )
 
             if not _is_valid_ipv4(observed_ip):
                 return ProxyStatus(
@@ -64,7 +71,12 @@ class ProxyChecker:
 
             reachable = True
         except requests.HTTPError as exc:
-            _logger.debug("Proxy HTTP failure: %s", exc)
+            _logger.debug(
+                "Proxy HTTP failure status=%s latency=%.3fs exception=%s",
+                exc.response.status_code if exc.response is not None else "unknown",
+                time.monotonic() - started,
+                exc,
+            )
             return ProxyStatus(
                 reachable=False,
                 expected_ip=expected_public_ip,
@@ -72,7 +84,11 @@ class ProxyChecker:
                 error=f"HTTP {exc.response.status_code}: {exc.request}",
             )
         except requests.RequestException as exc:
-            _logger.debug("Proxy request failure: %s", exc)
+            _logger.debug(
+                "Proxy request failure latency=%.3fs exception=%s",
+                time.monotonic() - started,
+                exc,
+            )
             return ProxyStatus(
                 reachable=False,
                 expected_ip=expected_public_ip,

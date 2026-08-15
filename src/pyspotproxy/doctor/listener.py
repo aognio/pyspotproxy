@@ -342,15 +342,14 @@ class RedsocksDiagnoser:
     def diagnose(self) -> RedsocksDiagnosis:
         """Diagnose the current state of the redsocks port."""
         diagnosis = self._inspector.inspect(self._bind_host, self._bind_port)
+        systemd_info = self._systemd_checker.check_service("redsocks")
 
         if not diagnosis.present:
             return RedsocksDiagnosis(
                 state=RedsocksState.FREE,
                 listener=None,
-                systemd_service=None,
+                systemd_service=systemd_info,
             )
-
-        systemd_info = self._systemd_checker.check_service("redsocks")
 
         state = RedsocksState.from_listener_kind(diagnosis.kind)
 
@@ -440,8 +439,14 @@ class SystemdChecker:
 
     def disable_service(self, service_name: str) -> subprocess.CompletedProcess:
         """Disable and stop a systemd service."""
-        return subprocess.run(
-            ["systemctl", "disable", "--now", service_name],
-            capture_output=True,
-            text=True,
+        command_runner = self._privileger.run if self._privileger else subprocess.run
+        stop_result = command_runner(["systemctl", "stop", service_name], check=False)
+        if stop_result.returncode != 0:
+            return stop_result
+        disable_result = command_runner(
+            ["systemctl", "disable", service_name],
+            check=False,
         )
+        if stop_result.stderr:
+            disable_result.stderr = f"{stop_result.stderr}\n{disable_result.stderr}".strip()
+        return disable_result

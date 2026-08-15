@@ -15,8 +15,6 @@ from typing import NamedTuple
 class RuntimePaths(NamedTuple):
     """Paths for SpotProxy runtime files."""
     base_dir: Path
-    redsocks_config: Path
-    redsocks_pid: Path
     tunnel_pid: Path
     tunnel_meta: Path
     supervisor_pid: Path
@@ -165,8 +163,6 @@ def get_runtime_paths(env: dict[str, str] | None = None) -> RuntimePaths:
 
     return RuntimePaths(
         base_dir=runtime_dir,
-        redsocks_config=runtime_dir / "redsocks.conf",
-        redsocks_pid=runtime_dir / "redsocks.pid",
         tunnel_pid=runtime_dir / "tunnel.pid",
         tunnel_meta=runtime_dir / "tunnel.json",
         supervisor_pid=runtime_dir / "supervisor.pid",

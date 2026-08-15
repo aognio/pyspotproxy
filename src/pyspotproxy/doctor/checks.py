@@ -25,6 +25,8 @@ from .models import (
     RedsocksDiagnosis,
     RedsocksState,
 )
+from ..config import RedsocksConfig, TunnelConfig
+from ..routing.redsocks import RedsocksManager
 
 
 @dataclass(frozen=True)
@@ -38,10 +40,12 @@ class CheckContext:
     redsocks_bind_port: int
     routing_users: tuple[str, ...]
     routing_ports: tuple[int, ...]
-    redsocks_config_path: str = "/run/pyspotproxy/redsocks.conf"
+    redsocks_config_path: str = "/etc/redsocks.conf"
     vm_public_ip: str | None = None
     ssh_username: str = "root"
     ssh_port: int = 22
+    supervisor_running: bool = False
+    routing_active: bool = False
 
 
 class Check:
@@ -389,11 +393,40 @@ class RoutingUserCheck(Check):
             )
 
 
+class SupervisorCheck(Check):
+    """Report whether the lifecycle supervisor is running."""
+
+    def __init__(self) -> None:
+        super().__init__("Supervisor", "Runtime")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        from ..runtime import get_runtime_paths
+
+        paths = get_runtime_paths()
+        if ctx.supervisor_running:
+            try:
+                pid = paths.supervisor_pid.read_text().strip()
+            except OSError:
+                pid = "unknown"
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.OK,
+                message=f"running (PID {pid})",
+            )
+        return DoctorCheck(
+            name=self.name,
+            category=self.category,
+            status=DoctorCheckStatus.INFO,
+            message="stopped",
+        )
+
+
 class SOCKSPortCheck(Check):
     """Check if the SOCKS tunnel port is available and classify the owner."""
 
     def __init__(self) -> None:
-        super().__init__("SOCKS", "Routing")
+        super().__init__("SOCKS tunnel", "Runtime")
 
     def run(self, ctx: CheckContext) -> DoctorCheck:
         privileger = SudoPrivilegeEscalator()
@@ -417,7 +450,7 @@ class SOCKSPortCheck(Check):
                     name=self.name,
                     category=self.category,
                     status=DoctorCheckStatus.OK,
-                    message=f"{addr} available",
+                    message=f"{addr} free",
                     fixable=False,
                 )
 
@@ -481,7 +514,7 @@ class RedsocksPortCheck(Check):
     """Check if the redsocks port is available and classify the owner."""
 
     def __init__(self) -> None:
-        super().__init__("Redsocks", "Routing")
+        super().__init__("Redsocks", "Runtime")
 
     def run(self, ctx: CheckContext) -> DoctorCheck:
         privileger = SudoPrivilegeEscalator()
@@ -494,13 +527,24 @@ class RedsocksPortCheck(Check):
 
         diagnosis = diagnoser.diagnose()
         full_diagnosis = diagnoser.diagnose_full()
-        return self._make_check(ctx, diagnosis, full_diagnosis)
+        manager = RedsocksManager(
+            RedsocksConfig(ctx.redsocks_bind_host, ctx.redsocks_bind_port),
+            TunnelConfig(ctx.tunnel_bind_host, ctx.tunnel_bind_port),
+            config_path=ctx.redsocks_config_path,
+        )
+        return self._make_check(
+            ctx,
+            diagnosis,
+            full_diagnosis,
+            manager.inspect_configuration(),
+        )
 
     def _make_check(
         self,
         ctx: CheckContext,
         diagnosis: RedsocksDiagnosis,
         full_diagnosis: ListenerDiagnosis,
+        config_status,
     ) -> DoctorCheck:
         """Convert diagnosis result to DoctorCheck."""
         details: list[str] = []
@@ -508,11 +552,49 @@ class RedsocksPortCheck(Check):
 
         match diagnosis.state:
             case RedsocksState.FREE:
+                service = diagnosis.systemd_service
+                if not config_status.matches:
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.ERROR,
+                        message="Redsocks configuration mismatch",
+                        fixable=True,
+                        details=self._config_details(config_status),
+                    )
+                if service and not service.is_active:
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.WARNING,
+                        message="Redsocks service stopped",
+                        fixable=True,
+                        details=self._service_details(service),
+                    )
+                if service and (service.is_active or service.is_enabled):
+                    details.append(
+                        "Service    redsocks.service ("
+                        + ", ".join(
+                            part for part, enabled in (
+                                ("active", service.is_active),
+                                ("enabled", service.is_enabled),
+                            ) if enabled
+                        )
+                        + ")"
+                    )
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.WARNING,
+                        message=f"{addr} listener absent; redsocks.service is active",
+                        fixable=True,
+                        details=tuple(details),
+                    )
                 return DoctorCheck(
                     name=self.name,
                     category=self.category,
                     status=DoctorCheckStatus.OK,
-                    message=f"{addr} available",
+                    message=f"{addr} free",
                     fixable=False,
                 )
 
@@ -527,8 +609,8 @@ class RedsocksPortCheck(Check):
                 return DoctorCheck(
                     name=self.name,
                     category=self.category,
-                    status=DoctorCheckStatus.OK,
-                    message=f"{addr} pyspotproxy redsocks running",
+                    status=DoctorCheckStatus.ERROR,
+                    message="Private pyspotproxy redsocks process detected; systemd service is required",
                     fixable=False,
                     details=tuple(details),
                 )
@@ -536,6 +618,15 @@ class RedsocksPortCheck(Check):
             case RedsocksState.SYSTEM_REDSOCKS:
                 listener = diagnosis.listener
                 service = diagnosis.systemd_service
+                if not config_status.matches:
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.ERROR,
+                        message="Redsocks configuration mismatch",
+                        fixable=True,
+                        details=self._config_details(config_status),
+                    )
                 if listener:
                     details.append(f"PID        {listener.pid or 'N/A'}")
                     details.append(f"User       {listener.username or 'N/A'}")
@@ -544,20 +635,28 @@ class RedsocksPortCheck(Check):
                     details.append(f"Config     {listener.config_path or '/etc/redsocks.conf'}")
                     if listener.ppid == 1:
                         details.append("Parent     PID 1 (systemd)")
-                if service and service.is_installed:
-                    status_parts = []
-                    if service.is_active:
-                        status_parts.append("active")
-                    if service.is_enabled:
-                        status_parts.append("enabled")
-                    if status_parts:
-                        details.append(f"Service    redsocks.service ({', '.join(status_parts)})")
+                details.extend(self._service_details(service))
+                details.append(
+                    f"Upstream   socks5://{ctx.tunnel_bind_host}:{ctx.tunnel_bind_port}"
+                )
                 return DoctorCheck(
                     name=self.name,
                     category=self.category,
-                    status=DoctorCheckStatus.WARNING,
-                    message="System redsocks service occupying SpotProxy port",
-                    fixable=True,
+                    status=(
+                        DoctorCheckStatus.OK
+                        if service and service.is_active and service.is_enabled
+                        else DoctorCheckStatus.WARNING
+                    ),
+                    message=(
+                        f"{addr} listening"
+                        if service and service.is_active and service.is_enabled
+                        else (
+                            "Redsocks service not enabled"
+                            if service and service.is_active
+                            else "Redsocks service stopped"
+                        )
+                    ),
+                    fixable=not (service and service.is_active and service.is_enabled),
                     details=tuple(details),
                 )
 
@@ -605,6 +704,28 @@ class RedsocksPortCheck(Check):
                     fixable=False,
                     details=tuple(details),
                 )
+
+    @staticmethod
+    def _config_details(config_status) -> tuple[str, ...]:
+        details = [f"Config     {config_status.path}"]
+        for key, (expected, configured) in config_status.mismatches.items():
+            details.append(f"{key:<10} expected {expected}")
+            details.append(f"{'':10} configured {configured}")
+        return tuple(details)
+
+    @staticmethod
+    def _service_details(service) -> list[str]:
+        if not service:
+            return []
+        state = ", ".join(
+            part
+            for part, enabled in (
+                ("active", service.is_active),
+                ("enabled", service.is_enabled),
+            )
+            if enabled
+        ) or "stopped, disabled"
+        return [f"Service    redsocks.service ({state})"]
 
 
 class RoutingPortsCheck(Check):
@@ -706,6 +827,7 @@ def get_all_checks(ctx: CheckContext) -> list[Check]:
 
     checks.append(SSHPrivateKeyCheck())
     checks.append(SSHPublicKeyCheck())
+    checks.append(SupervisorCheck())
 
     for username in ctx.routing_users:
         checks.append(RoutingUserCheck(username))
@@ -722,7 +844,7 @@ class ManagedTunnelHealthCheck(Check):
     """Check if the managed persistent tunnel is healthy."""
 
     def __init__(self) -> None:
-        super().__init__("Tunnel", "Routing")
+        super().__init__("Tunnel", "Runtime")
 
     def run(self, ctx: CheckContext) -> DoctorCheck:
         try:
@@ -773,15 +895,36 @@ class ManagedTunnelHealthCheck(Check):
                     return DoctorCheck(
                         name=self.name,
                         category=self.category,
-                        status=DoctorCheckStatus.WARNING,
-                        message="Tunnel not running",
-                        fixable=True,
+                        status=(
+                            DoctorCheckStatus.ERROR
+                            if ctx.supervisor_running or ctx.routing_active
+                            else DoctorCheckStatus.INFO
+                        ),
+                        message=(
+                            "Persistent PySpotProxy tunnel not running"
+                            if ctx.supervisor_running or ctx.routing_active
+                            else "stopped (no supervisor or active routing)"
+                        ),
+                        fixable=ctx.supervisor_running,
+                        details=(
+                            ("Routing    ERROR: active while tunnel is unavailable",)
+                            if ctx.routing_active
+                            else ()
+                        ),
                     )
                 return DoctorCheck(
                     name=self.name,
                         category=self.category,
-                    status=DoctorCheckStatus.WARNING,
-                    message="Tunnel not running (VM IP unknown — run 'doctor fix' with cloud config)",
+                    status=(
+                        DoctorCheckStatus.ERROR
+                        if ctx.supervisor_running or ctx.routing_active
+                        else DoctorCheckStatus.INFO
+                    ),
+                    message=(
+                        "Persistent PySpotProxy tunnel not running"
+                        if ctx.supervisor_running or ctx.routing_active
+                        else "stopped (no supervisor or active routing)"
+                    ),
                     fixable=False,
                 )
 

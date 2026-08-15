@@ -3,6 +3,7 @@
 import platform
 import logging
 import subprocess
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -161,7 +162,7 @@ class Doctor:
         self._ctx = ctx
         self._privileger = privileger or SudoPrivilegeEscalator()
         self._package_manager = package_manager
-        self._systemd_checker = SystemdChecker(privileger)
+        self._systemd_checker = SystemdChecker(self._privileger)
 
     def diagnose(self) -> DoctorReport:
         """Run all diagnostic checks (read-only)."""
@@ -211,35 +212,67 @@ class Doctor:
 
         return tuple(missing)
 
-    def _has_system_redsocks_conflict(self) -> bool:
-        """Check if the system redsocks service is occupying the configured port."""
-        from .listener import RedsocksDiagnoser
+    def _redsocks_manager(self):
+        from ..config import RedsocksConfig, TunnelConfig
+        from ..routing.redsocks import RedsocksManager
 
-        diagnoser = RedsocksDiagnoser(
-            bind_host=self._ctx.redsocks_bind_host,
-            bind_port=self._ctx.redsocks_bind_port,
-            pyspotproxy_config_path=self._ctx.redsocks_config_path,
-            privileger=self._privileger,
+        return RedsocksManager(
+            RedsocksConfig(self._ctx.redsocks_bind_host, self._ctx.redsocks_bind_port),
+            TunnelConfig(self._ctx.tunnel_bind_host, self._ctx.tunnel_bind_port),
+            config_path=self._ctx.redsocks_config_path,
         )
-        diagnosis = diagnoser.diagnose()
-        return diagnosis.state == RedsocksState.SYSTEM_REDSOCKS
 
-    def _disable_system_redsocks_service(self) -> tuple[bool, str]:
-        """Disable the system redsocks service. Returns (success, message)."""
-        service_info = self._systemd_checker.check_service("redsocks")
+    def _repair_redsocks_config(self) -> tuple[bool, str]:
+        manager = self._redsocks_manager()
+        status = manager.inspect_configuration()
+        if status.matches:
+            return True, "Redsocks configuration already matches"
+        try:
+            original = status.path.read_text()
+        except OSError as exc:
+            return False, f"Cannot read {status.path}: {exc}"
+        repaired = manager.repair_configuration_text(original)
+        if repaired is None:
+            return False, f"Cannot safely update relevant redsocks block in {status.path}"
+        temporary_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", delete=False) as temporary:
+                temporary.write(repaired)
+                temporary_path = temporary.name
+            result = self._privileger.run(
+                ["install", "-m", "644", temporary_path, str(status.path)],
+                check=False,
+            )
+            if result.returncode != 0:
+                return False, f"Could not update {status.path}: {result.stderr.strip()}"
+            return True, f"Updated {status.path}"
+        finally:
+            if temporary_path:
+                Path(temporary_path).unlink(missing_ok=True)
 
-        if not service_info.is_installed:
-            return True, "redsocks.service not installed"
-
-        if not service_info.is_active and not service_info.is_enabled:
-            return True, "redsocks.service already stopped and disabled"
-
-        result = self._systemd_checker.disable_service("redsocks")
-
-        if result.returncode == 0:
-            return True, "Stopped and disabled redsocks.service"
-        else:
-            return False, f"Failed to stop redsocks.service: {result.stderr}"
+    def _ensure_redsocks_service(self, restart: bool = False) -> tuple[bool, tuple[str, ...]]:
+        manager = self._redsocks_manager()
+        status = manager.service_status()
+        if not status.installed:
+            return False, ("redsocks.service is not installed",)
+        actions: list[str] = []
+        if not status.enabled:
+            result = self._privileger.run(["systemctl", "enable", "redsocks"], check=False)
+            if result.returncode != 0:
+                return False, (f"Could not enable redsocks.service: {result.stderr.strip()}",)
+            actions.append("Enabled redsocks.service")
+        if restart or (status.active and not manager.is_listening()):
+            result = self._privileger.run(["systemctl", "restart", "redsocks"], check=False)
+            if result.returncode != 0:
+                return False, (f"Could not restart redsocks.service: {result.stderr.strip()}",)
+            actions.append("Restarted redsocks.service")
+            status = manager.service_status()
+        if not status.active:
+            result = self._privileger.run(["systemctl", "start", "redsocks"], check=False)
+            if result.returncode != 0:
+                return False, (f"Could not start redsocks.service: {result.stderr.strip()}",)
+            actions.append("Started redsocks.service")
+        return True, tuple(actions)
 
     def fix(self) -> tuple[DoctorReport, PackageInstallResult | None, tuple[str, ...]]:
         """Attempt to fix fixable issues.
@@ -247,7 +280,7 @@ class Doctor:
         Returns (final_report, install_result, service_actions).
         """
         report = self.diagnose()
-        fixable = report.fixable_issues
+        fixable = report.fixable_issues + report.fixable_warnings
         service_messages: list[str] = []
 
         if not fixable:
@@ -261,20 +294,24 @@ class Doctor:
 
         if packages_to_install and self._package_manager:
             install_result = self._package_manager.install(list(packages_to_install))
-
-            if install_result and install_result.success:
-                final_report = self.diagnose()
-                if self._has_system_redsocks_conflict():
-                    success, msg = self._disable_system_redsocks_service()
-                    service_messages.append(msg)
-                    final_report = self.diagnose()
-                return final_report, install_result, tuple(service_messages)
+            if not install_result.success:
+                return report, install_result, tuple(service_messages)
 
         final_report = self.diagnose()
-
-        if self._has_system_redsocks_conflict():
-            success, msg = self._disable_system_redsocks_service()
-            service_messages.append(msg)
+        config_changed = False
+        config_checks = [check for check in final_report.checks if check.name == "Redsocks"]
+        if any(check.status == DoctorCheckStatus.ERROR and "configuration" in check.message.lower() for check in config_checks):
+            success, message = self._repair_redsocks_config()
+            service_messages.append(message)
+            if not success:
+                return final_report, install_result, tuple(service_messages)
+            config_changed = True
             final_report = self.diagnose()
+
+        success, actions = self._ensure_redsocks_service(restart=config_changed)
+        service_messages.extend(actions)
+        if not success:
+            return final_report, install_result, tuple(service_messages)
+        final_report = self.diagnose()
 
         return final_report, install_result, tuple(service_messages)

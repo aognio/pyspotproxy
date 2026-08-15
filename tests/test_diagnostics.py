@@ -7,7 +7,9 @@ from pyspotproxy.cli.console import CLIConsole
 from pyspotproxy.diagnostics import (
     configure_logging,
     format_command,
+    log_subprocess_result,
     redact_text,
+    timed,
 )
 
 
@@ -55,3 +57,39 @@ def test_verbose_logging_writes_runtime_log(monkeypatch, tmp_path: Path) -> None
     for handler in list(root_logger.handlers):
         root_logger.removeHandler(handler)
         handler.close()
+
+
+def test_subprocess_diagnostics_include_elapsed_and_redacted_output(caplog) -> None:
+    logger = logging.getLogger("pyspotproxy.test.subprocess")
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        log_subprocess_result(
+            logger,
+            ["curl", "--token", "secret-value"],
+            7,
+            stderr="Authorization: Bearer hidden",
+            elapsed=0.125,
+        )
+
+    text = caplog.text
+    assert "exit code: 7" in text
+    assert "elapsed: 0.125s" in text
+    assert "secret-value" not in text
+    assert "hidden" not in text
+
+
+def test_timed_logs_failure_and_cause(caplog) -> None:
+    logger = logging.getLogger("pyspotproxy.test.timed")
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        try:
+            with timed(logger, "demo"):
+                try:
+                    raise OSError("provider unavailable")
+                except OSError as cause:
+                    raise RuntimeError("reconciliation failed") from cause
+        except RuntimeError:
+            pass
+
+    assert "operation_started name=demo" in caplog.text
+    assert "operation_failed name=demo" in caplog.text
+    assert "CAUSE operation=demo exception=OSError" in caplog.text
+    assert "reconciliation failed" in caplog.text

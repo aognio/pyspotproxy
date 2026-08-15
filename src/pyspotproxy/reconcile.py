@@ -11,7 +11,7 @@ It does NOT belong to Doctor and is NOT the primary lifecycle manager.
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .cloud.gcp import GCPCompute
 from .config import Config
@@ -52,6 +52,9 @@ class ReconciliationResult:
     success: bool
     message: str
     state: SystemState | None = None
+    changed: int = 0
+    components: dict[str, str] = field(default_factory=dict)
+    elapsed: float | None = None
 
 
 class Reconciler:
@@ -69,8 +72,9 @@ class Reconciler:
     desired state. It does not maintain loop state; that belongs to Supervisor.
     """
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, verbose: bool = False) -> None:
         self._config = config
+        self._verbose = verbose
         self._compute = GCPCompute(config.cloud.gcp)
         self._ssh_provisioner = SSHProvisioner(config.ssh)
         self._managed_tunnel = ManagedTunnel(config.ssh, config.tunnel)
@@ -146,11 +150,12 @@ class Reconciler:
         )
         info = self._managed_tunnel.status()
         _logger.debug(
-            "Tunnel inspection running=%s owned=%s pid=%s target_ip=%s",
+            "Tunnel inspection running=%s owned=%s pid=%s target_ip=%s process=%s",
             info.running,
             info.owned_by_spotproxy,
             info.pid,
             info.target_ip,
+            info.process_info or "<unknown>",
         )
         if not info.running:
             return TunnelComponentState(state=ComponentState.MISSING)
@@ -186,10 +191,15 @@ class Reconciler:
             self._config.routing.redsocks.bind_port,
         )
         listening = self._redsocks.is_listening()
+        healthy = listening and self._redsocks.is_healthy()
         return RedsocksComponentState(
             running=listening,
             listening=listening,
-            state=ComponentState.HEALTHY if listening else ComponentState.MISSING,
+            state=(
+                ComponentState.HEALTHY
+                if healthy
+                else ComponentState.DEGRADED if listening else ComponentState.MISSING
+            ),
         )
 
     def _inspect_routing(self) -> RoutingComponentState:
@@ -362,21 +372,32 @@ class Reconciler:
         )
 
     def reconcile_redsocks(self) -> ReconciliationResult:
-        """Ensure redsocks is running and listening."""
-        if self._redsocks.is_listening():
-            _logger.debug("Redsocks already listening; no action required")
-            return ReconciliationResult(success=True, message="redsocks already running")
+        """Ensure the system redsocks service is configured and healthy."""
+        if self._redsocks.is_healthy():
+            _logger.debug("Redsocks service healthy; no action required")
+            return ReconciliationResult(success=True, message="redsocks service healthy")
 
-        _logger.debug("Redsocks decision: start missing listener")
+        configuration = self._redsocks.inspect_configuration()
+        if not configuration.matches:
+            mismatches = ", ".join(
+                f"{key} expected={expected} configured={configured}"
+                for key, (expected, configured) in configuration.mismatches.items()
+            )
+            raise ReconciliationError(
+                f"Redsocks configuration mismatch in {configuration.path}: {mismatches}; "
+                "run `pyspotproxy doctor fix`"
+            )
+
+        _logger.debug("Redsocks decision: ensure systemd service active and enabled")
         try:
-            self._redsocks.start()
+            self._redsocks.ensure_service()
         except RedsocksError as e:
-            raise ReconciliationError(f"Failed to start redsocks: {e}") from e
+            raise ReconciliationError(f"Failed to ensure redsocks.service: {e}") from e
 
-        if not self._redsocks.is_listening():
-            raise ReconciliationError("redsocks failed to start listening")
+        if not self._redsocks.is_healthy():
+            raise ReconciliationError("redsocks.service is not listening with the expected configuration")
 
-        return ReconciliationResult(success=True, message="redsocks started")
+        return ReconciliationResult(success=True, message="redsocks service started or reused")
 
     def reconcile_routing(
         self,
@@ -441,31 +462,66 @@ class Reconciler:
             enable_routing: Whether to enable routing. Set to False when proxy
                            path is unhealthy to avoid black-holing configured users.
         """
-        _logger.debug("Reconciliation pass started enable_routing=%s", enable_routing)
-        self.reconcile_vm()
-        self.reconcile_tunnel()
+        started = time.monotonic()
+        _logger.debug(
+            "Reconciliation pass started enable_routing=%s verbose=%s",
+            enable_routing,
+            getattr(self, "_verbose", False),
+        )
+        vm_result = self.reconcile_vm()
+        tunnel_result = self.reconcile_tunnel()
 
         try:
-            self.reconcile_proxy()
+            proxy_result = self.reconcile_proxy()
         except ProxyPathError:
-            _logger.warning("Proxy path unhealthy, disabling routing for safety")
+            _logger.warning(
+                "Proxy unhealthy -> routing intentionally disabled"
+            )
             self.reconcile_routing(enable_routing=False)
-            return ReconciliationResult(
+            elapsed = time.monotonic() - started
+            result = ReconciliationResult(
                 success=False,
                 message="Proxy path unhealthy, routing disabled for safety",
                 state=self.inspect(),
+                changed=1,
+                components={"vm": "ready", "tunnel": "ready", "proxy": "unhealthy", "routing": "disabled"},
+                elapsed=elapsed,
             )
+            _logger.debug(
+                "Reconciliation summary changed=%s healthy=%s vm=%s tunnel=%s redsocks=unchanged routing=disabled elapsed=%.2fs",
+                result.changed, result.success, vm_result.message, tunnel_result.message, elapsed,
+            )
+            return result
 
         try:
-            self.reconcile_redsocks()
+            redsocks_result = self.reconcile_redsocks()
         except ReconciliationError:
-            _logger.warning("redsocks unhealthy, disabling routing for safety")
+            _logger.warning("Redsocks unhealthy -> routing intentionally disabled")
             self.reconcile_routing(enable_routing=False)
             raise
-        self.reconcile_routing(enable_routing=enable_routing)
+        routing_result = self.reconcile_routing(enable_routing=enable_routing)
 
-        _logger.debug("Reconciliation pass completed successfully")
-        return ReconciliationResult(success=True, message="Full reconciliation complete")
+        elapsed = time.monotonic() - started
+        components = {
+            "vm": "changed" if "provision" in vm_result.message.lower() or "start" in vm_result.message.lower() else "reused",
+            "tunnel": "changed" if "started" in tunnel_result.message.lower() else "reused",
+            "redsocks": "changed" if "started" in redsocks_result.message.lower() else "reused",
+            "routing": "changed" if "active with" not in routing_result.message.lower() or not routing_result.message.startswith("Routing active with") else "reused",
+        }
+        changed = sum(value == "changed" for value in components.values())
+        result = ReconciliationResult(
+            success=True,
+            message="Full reconciliation complete",
+            changed=changed,
+            components=components,
+            elapsed=elapsed,
+        )
+        _logger.debug(
+            "Proxy verified -> routing restored; Reconciliation summary changed=%s healthy=true vm=%s tunnel=%s redsocks=%s routing=%s elapsed=%.2fs",
+            changed,
+            components["vm"], components["tunnel"], components["redsocks"], components["routing"], elapsed,
+        )
+        return result
 
     def _read_supervisor_pid(self) -> int | None:
         """Read the supervisor PID from the runtime file."""

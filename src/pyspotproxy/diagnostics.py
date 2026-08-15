@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
+import platform
 import re
 import shlex
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from .runtime import get_runtime_paths
 
@@ -100,14 +104,84 @@ def log_subprocess_result(
     returncode: int,
     stdout: str | None = None,
     stderr: str | None = None,
+    elapsed: float | None = None,
 ) -> None:
     """Log safe command results at debug level."""
     logger.debug("Executing: %s", format_command(command))
     logger.debug("Process exit code: %s", returncode)
+    if elapsed is not None:
+        logger.debug("Process elapsed: %.3fs", elapsed)
     if stdout:
         logger.debug("stdout: %s", truncate_output(stdout))
     if stderr:
         logger.debug("stderr: %s", truncate_output(stderr))
+
+
+@contextmanager
+def timed(logger: logging.Logger, operation: str, **fields: object) -> Iterator[None]:
+    """Log an operation's observed start, result, timing, and failures."""
+    details = " ".join(f"{key}={redact_text(str(value))}" for key, value in fields.items())
+    suffix = f" {details}" if details else ""
+    started = time.monotonic()
+    logger.debug("OBSERVED operation_started name=%s%s", operation, suffix)
+    try:
+        yield
+    except Exception as exc:
+        elapsed = time.monotonic() - started
+        logger.exception(
+            "ERROR operation_failed name=%s elapsed=%.3fs exception=%s: %s",
+            operation,
+            elapsed,
+            type(exc).__name__,
+            redact_text(str(exc)),
+        )
+        if exc.__cause__ is not None:
+            logger.debug(
+                "CAUSE operation=%s exception=%s: %s",
+                operation,
+                type(exc.__cause__).__name__,
+                redact_text(str(exc.__cause__)),
+            )
+        raise
+    else:
+        logger.debug(
+            "CHANGED operation_completed name=%s elapsed=%.3fs",
+            operation,
+            time.monotonic() - started,
+        )
+
+
+def log_process_context(
+    logger: logging.Logger,
+    *,
+    foreground: bool,
+    runtime_path: Path | None = None,
+    log_path: Path | None = None,
+) -> None:
+    """Log safe process/runtime context useful for reproducing a run."""
+    logger.debug(
+        "PROCESS python=%s pid=%s ppid=%s uid=%s cwd=%s mode=%s runtime=%s log=%s",
+        platform.python_version(),
+        os.getpid(),
+        os.getppid(),
+        os.getuid(),
+        Path.cwd(),
+        "foreground" if foreground else "background",
+        runtime_path or "<unknown>",
+        log_path or "<unknown>",
+    )
+
+
+def log_exception(logger: logging.Logger, message: str, exc: BaseException) -> None:
+    """Log an exception with safe details and traceback at DEBUG level."""
+    logger.error("%s: %s: %s", message, type(exc).__name__, redact_text(str(exc)))
+    if exc.__cause__ is not None:
+        logger.debug(
+            "Cause: %s: %s",
+            type(exc.__cause__).__name__,
+            redact_text(str(exc.__cause__)),
+        )
+    logger.debug("Traceback for %s", message, exc_info=exc)
 
 
 def get_log_path() -> Path:

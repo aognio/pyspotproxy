@@ -90,14 +90,12 @@ def test_stop_tears_down_only_managed_components() -> None:
         with patch("pyspotproxy.main.is_supervisor_running", side_effect=[True, False]):
             with patch("pyspotproxy.main.os.kill") as kill:
                 with patch("pyspotproxy.main.NftablesRouter") as router_type:
-                    with patch("pyspotproxy.main.RedsocksManager") as redsocks_type:
-                        with patch("pyspotproxy.main.ManagedTunnel") as tunnel_type:
-                            with patch("pyspotproxy.main.GCPCompute") as compute_type:
-                                service_stop(config, console)
+                    with patch("pyspotproxy.main.ManagedTunnel") as tunnel_type:
+                        with patch("pyspotproxy.main.GCPCompute") as compute_type:
+                            service_stop(config, console)
 
     kill.assert_called_once()
     router_type.return_value.disable.assert_called_once_with()
-    redsocks_type.return_value.stop.assert_called_once_with()
     tunnel_type.return_value.stop.assert_called_once_with()
     compute_type.return_value.delete_instance_by_name.assert_called_once_with(
         "spotproxy-vm"
@@ -135,3 +133,20 @@ def test_redsocks_failure_disables_routing() -> None:
         reconciler.reconcile_full()
 
     reconciler.reconcile_routing.assert_called_once_with(enable_routing=False)
+
+
+def test_foreign_redsocks_listener_blocks_convergence_and_routing() -> None:
+    reconciler = Reconciler.__new__(Reconciler)
+    reconciler.reconcile_vm = MagicMock()
+    reconciler._redsocks = MagicMock()
+    reconciler._redsocks.is_healthy.return_value = False
+    reconciler._redsocks.inspect_configuration.return_value = MagicMock(
+        matches=True,
+        path="/etc/redsocks.conf",
+        mismatches={},
+    )
+    reconciler._redsocks.ensure_service.side_effect = None
+
+    with pytest.raises(ReconciliationError, match="not listening"):
+        reconciler.reconcile_redsocks()
+    reconciler._redsocks.ensure_service.assert_called_once_with()

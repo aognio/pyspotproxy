@@ -17,6 +17,7 @@ from .checks import (
     RedsocksPortCheck,
     MonitoringIntervalCheck,
     SSHConfigCheck,
+    SupervisorCheck,
 )
 from .doctor import (
     Doctor,
@@ -70,6 +71,7 @@ __all__ = [
     "RoutingPortsCheck",
     "MonitoringIntervalCheck",
     "SSHConfigCheck",
+    "SupervisorCheck",
     "RedsocksState",
     "RedsocksDiagnosis",
     "ListenerInfo",
