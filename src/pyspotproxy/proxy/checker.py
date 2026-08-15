@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 
 import requests
@@ -5,11 +6,23 @@ import requests
 from ..config import ProxyConfig, TunnelConfig
 
 
+IPV4_PATTERN = re.compile(r"^(\d{1,3}\.){3}\d{1,3}$")
+
+
 @dataclass(frozen=True)
 class ProxyStatus:
     reachable: bool
     expected_ip: str | None
     observed_ip: str | None
+    error: str | None = None
+
+
+def _is_valid_ipv4(text: str) -> bool:
+    """Check if text is a valid IPv4 address."""
+    if not IPV4_PATTERN.match(text):
+        return False
+    parts = text.split(".")
+    return all(0 <= int(part) <= 255 for part in parts)
 
 
 class ProxyChecker:
@@ -33,11 +46,32 @@ class ProxyChecker:
                 proxies={"https": proxy_url, "http": proxy_url},
                 timeout=self._proxy_config.check_timeout,
             )
+            response.raise_for_status()
             observed_ip = response.text.strip()
+
+            if not _is_valid_ipv4(observed_ip):
+                return ProxyStatus(
+                    reachable=False,
+                    expected_ip=expected_public_ip,
+                    observed_ip=observed_ip,
+                    error="Response is not a valid IPv4 address",
+                )
+
             reachable = True
-        except requests.RequestException:
-            observed_ip = None
-            reachable = False
+        except requests.HTTPError as exc:
+            return ProxyStatus(
+                reachable=False,
+                expected_ip=expected_public_ip,
+                observed_ip=None,
+                error=f"HTTP {exc.response.status_code}: {exc.request}",
+            )
+        except requests.RequestException as exc:
+            return ProxyStatus(
+                reachable=False,
+                expected_ip=expected_public_ip,
+                observed_ip=None,
+                error=str(exc),
+            )
 
         return ProxyStatus(
             reachable=reachable,

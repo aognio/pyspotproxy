@@ -153,15 +153,14 @@ def proxy_check(compute: GCPCompute, config: Config, console: CLIConsole) -> Non
 
     try:
         with console.status(f"Starting SOCKS tunnel on {bind_addr}..."):
-            with tunnel.connected(health.public_ip):
-                pass
+            with tunnel.connected(health.public_ip) as active_tunnel:
+                active_tunnel.wait_until_ready()
+                console.success("Tunnel ready")
+                console.print()
 
-        console.success("Tunnel ready")
-        console.print()
-
-        with console.status("Checking HTTPS proxy..."):
-            checker = ProxyChecker(config.proxy, config.tunnel)
-            status = checker.check(health.public_ip)
+                with console.status("Checking HTTPS proxy..."):
+                    checker = ProxyChecker(config.proxy, config.tunnel)
+                    status = checker.check(health.public_ip)
 
         if status.reachable and status.expected_ip == status.observed_ip:
             console.success("Proxy check passed")
@@ -173,6 +172,8 @@ def proxy_check(compute: GCPCompute, config: Config, console: CLIConsole) -> Non
             console.print()
             console.kv("Expected IP", status.expected_ip or "N/A")
             console.kv("Observed IP", status.observed_ip or "N/A")
+            if status.error:
+                console.kv("Error", status.error)
             sys.exit(1)
 
     except TunnelError as e:
