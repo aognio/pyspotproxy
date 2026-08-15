@@ -61,50 +61,29 @@ class GCPCompute:
 
         return image.self_link
 
-    def create_instance(self) -> Instance:
+    def create_instance(
+        self,
+        ssh_username: str,
+        ssh_public_key: str,
+    ) -> Instance:
         cfg = self.config.instance
 
-        source_image = self._get_source_image()
-
-        disk = compute_v1.AttachedDisk(
-            boot=True,
-            auto_delete=True,
-            initialize_params=compute_v1.AttachedDiskInitializeParams(
-                source_image=source_image,
-                disk_size_gb=cfg.disk_size_gb,
-                disk_type=f"zones/{self.config.zone}/diskTypes/{cfg.disk_type}",
-            ),
-        )
-
-        network_interface = compute_v1.NetworkInterface(
-            name="global/networks/default",
-            access_configs=[
-                compute_v1.AccessConfig(
-                    name="External NAT",
-                    type_="ONE_TO_ONE_NAT",
-                )
-            ],
-        )
-
-        instance = compute_v1.Instance(
+        gcp_instance = compute_v1.Instance(
             name=cfg.name,
-            machine_type=f"zones/{self.config.zone}/machineTypes/{cfg.machine_type}",
-            disks=[disk],
-            network_interfaces=[network_interface],
+            machine_type=self._machine_type_url(),
+            disks=[self._build_boot_disk()],
+            network_interfaces=[self._build_network_interface()],
+            metadata=self._build_metadata(
+                ssh_username,
+                ssh_public_key,
+            ),
+            scheduling=self._build_scheduling(),
         )
-
-        if cfg.spot:
-            instance.scheduling = compute_v1.Scheduling(
-                provisioning_model="SPOT",
-                instance_termination_action="DELETE",
-                automatic_restart=False,
-                on_host_maintenance="TERMINATE",
-            )
 
         operation = self._instances.insert(
             project=self.config.project,
             zone=self.config.zone,
-            instance_resource=instance,
+            instance_resource=gcp_instance,
         )
 
         operation.result()
@@ -118,20 +97,110 @@ class GCPCompute:
 
         return instance
 
-    def health(self, instance: Instance) -> HealthStatus:
-    
-        if instance is None:
-            return HealthStatus(
-                exists=False,
-                running=False,
-            )
-
-        return HealthStatus(
-            exists=True,
-            running=instance.status == "RUNNING",
-            public_ip=instance.public_ip,
+    def _machine_type_url(self) -> str:
+        return (
+            f"zones/{self.config.zone}/machineTypes/"
+            f"{self.config.instance.machine_type}"
         )
+
+
+    def _build_boot_disk(self) -> compute_v1.AttachedDisk:
+        cfg = self.config.instance
+
+        return compute_v1.AttachedDisk(
+            boot=True,
+            auto_delete=True,
+            initialize_params=compute_v1.AttachedDiskInitializeParams(
+                source_image=self._get_source_image(),
+                disk_size_gb=cfg.disk_size_gb,
+                disk_type=(
+                    f"zones/{self.config.zone}/diskTypes/"
+                    f"{cfg.disk_type}"
+                ),
+            ),
+        )
+
+
+    def _build_network_interface(
+        self,
+    ) -> compute_v1.NetworkInterface:
+        return compute_v1.NetworkInterface(
+            name="global/networks/default",
+            access_configs=[
+                compute_v1.AccessConfig(
+                    name="External NAT",
+                    type_="ONE_TO_ONE_NAT",
+                )
+            ],
+        )
+
+
+    def _build_metadata(
+        self,
+        ssh_username: str,
+        ssh_public_key: str,
+    ) -> compute_v1.Metadata:
+        return compute_v1.Metadata(
+            items=[
+                compute_v1.Items(
+                    key="ssh-keys",
+                    value=f"{ssh_username}:{ssh_public_key}",
+                )
+            ]
+        )
+
+
+    def _build_scheduling(self) -> compute_v1.Scheduling | None:
+        if not self.config.instance.spot:
+            return None
+
+        return compute_v1.Scheduling(
+            provisioning_model="SPOT",
+            instance_termination_action="DELETE",
+            automatic_restart=False,
+            on_host_maintenance="TERMINATE",
+        )
+
+    def health(self, instance: Instance | None) -> HealthStatus:
+        
+            if instance is None:
+                return HealthStatus(
+                    exists=False,
+                    running=False,
+                )
+
+            return HealthStatus(
+                exists=True,
+                running=instance.status == "RUNNING",
+                public_ip=instance.public_ip,
+            )
 
     def health_by_instance_name(self, name: str) -> HealthStatus:
         instance = self.get_instance(name)
         return self.health(instance)
+
+    def delete_instance(self, instance: Instance | None) -> bool:
+        """Delete an instance. Return False if instance is None."""
+
+        if instance is None:
+            return False
+
+        operation = self._instances.delete(
+            project=self.config.project,
+            zone=self.config.zone,
+            instance=instance.name,
+        )
+
+        operation.result()
+
+        return True
+
+    def delete_instance_by_name(self, name: str) -> bool:
+        """Delete an instance by name. Return False if it does not exist."""
+
+        instance = self.get_instance(name)
+        if instance is None:
+            return False
+
+        return self.delete_instance(instance)
+

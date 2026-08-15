@@ -28,8 +28,17 @@ class CloudConfig:
 
 
 @dataclass(frozen=True)
+class SSHConfig:
+    username: str
+    private_key: Path
+    public_key: Path
+    port: int = 22
+
+
+@dataclass(frozen=True)
 class Config:
     cloud: CloudConfig
+    ssh: SSHConfig
 
     @classmethod
     def from_file(cls, path: str | Path) -> "Config":
@@ -62,6 +71,17 @@ class Config:
             gcp=gcp_config,
         )
 
+        ssh_data = data["ssh"]
+
+        ssh_config = SSHConfig(
+            username=ssh_data["username"],
+            private_key=Path(ssh_data["private_key"]).expanduser(),
+            public_key=Path(ssh_data["public_key"]).expanduser(),
+            port=ssh_data.get("port", 22),
+        )
+
         return cls(
             cloud=cloud_config,
+            ssh=ssh_config,
         )
+ 

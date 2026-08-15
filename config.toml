@@ -11,3 +11,9 @@ image_family = "ubuntu-2404-lts-amd64"
 disk_size_gb = 10
 disk_type = "pd-standard"
 spot = true
+
+[ssh]
+username = "gnrfan"
+private_key = "~/.ssh/id_rsa_proxy_client"
+public_key = "~/.ssh/id_rsa_proxy_client.pub"
+port = 22
