@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 import os
 import select
 import signal
@@ -11,6 +12,7 @@ from .cli.parser import _preparse_presentation_args, SpotProxyArgumentParser
 from .cloud.gcp import GCPCompute
 from .config import Config
 from .config_editor import ConfigEditor
+from .diagnostics import configure_logging, disable_terminal_logging, get_log_path
 from .doctor import (
     CheckContext,
     Doctor,
@@ -93,6 +95,8 @@ def service_status(config: Config, console: CLIConsole) -> None:
     else:
         console.kv("Routing", f"{console._symbols['inactive']} disabled")
 
+    console.kv("Log", str(get_log_path()))
+
 
 def service_start(
     config: Config,
@@ -130,6 +134,7 @@ def service_start(
     if pid == 0:
         os.close(read_fd)
         os.setsid()
+        disable_terminal_logging()
         os.close(0)
         os.close(1)
         os.close(2)
@@ -899,6 +904,7 @@ def _get_vm_public_ip(compute: GCPCompute, config: Config) -> str | None:
 
 def doctor_diagnose(config: Config, console: CLIConsole) -> None:
     """Run doctor diagnostics."""
+    compute = GCPCompute(config.cloud.gcp)
     vm_public_ip = _get_vm_public_ip(compute, config)
     ctx = _create_doctor_context(config, vm_public_ip)
     doctor = Doctor(ctx)
@@ -1052,6 +1058,13 @@ def parse_args() -> argparse.Namespace:
         "--monochrome",
         action="store_true",
         help="Disable colors",
+    )
+
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show detailed diagnostics and enable debug logging",
     )
 
     subparsers = parser.add_subparsers(
@@ -1276,7 +1289,11 @@ def main() -> None:
         show_help([], style=style, monochrome=monochrome)
         sys.exit(0)
 
+    configure_logging(args.verbose)
+    log = logging.getLogger("pyspotproxy")
+    log.debug("Loading configuration: %s", args.config)
     config = Config.from_file(args.config)
+    log.debug("Validating configuration")
 
     cli_style = args.cli_style or config.cli.style
     monochrome = args.monochrome or config.cli.monochrome
@@ -1286,6 +1303,7 @@ def main() -> None:
         style=cli_style,
         monochrome=monochrome,
         animations=animations,
+        verbose=args.verbose,
     )
 
     compute = GCPCompute(config.cloud.gcp)

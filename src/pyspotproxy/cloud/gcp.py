@@ -1,7 +1,12 @@
+import logging
+
 from google.api_core.exceptions import NotFound
 from google.cloud import compute_v1
 from ..config import GCPConfig
 from .models import Instance, HealthStatus
+
+
+_logger = logging.getLogger(__name__)
 
 
 class GCPCompute:
@@ -21,6 +26,13 @@ class GCPCompute:
     def get_instance(self, name: str) -> Instance | None:
         """Return an instance by name, or None if it does not exist."""
 
+        _logger.debug(
+            "Looking up GCP instance %s in project=%s zone=%s",
+            name,
+            self.config.project,
+            self.config.zone,
+        )
+
         try:
             vm = self._instances.get(
                 project=self.config.project,
@@ -28,9 +40,17 @@ class GCPCompute:
                 instance=name,
             )
         except NotFound:
+            _logger.debug("GCP instance %s not found", name)
             return None
 
-        return self._to_instance(vm)
+        instance = self._to_instance(vm)
+        _logger.debug(
+            "GCP instance %s status=%s public_ip=%s",
+            instance.name,
+            instance.status,
+            instance.public_ip or "none",
+        )
+        return instance
 
     @staticmethod
     def _to_instance(vm: compute_v1.Instance) -> Instance:
@@ -67,6 +87,13 @@ class GCPCompute:
         ssh_public_key: str,
     ) -> Instance:
         cfg = self.config.instance
+        _logger.debug(
+            "Creating GCP Spot VM name=%s machine_type=%s zone=%s provisioning_model=%s",
+            cfg.name,
+            cfg.machine_type,
+            self.config.zone,
+            "SPOT" if cfg.spot else "STANDARD",
+        )
 
         gcp_instance = compute_v1.Instance(
             name=cfg.name,
@@ -87,6 +114,7 @@ class GCPCompute:
         )
 
         operation.result()
+        _logger.debug("GCP instance creation operation completed for %s", cfg.name)
 
         instance = self.get_instance(cfg.name)
 
@@ -185,6 +213,8 @@ class GCPCompute:
         if instance is None:
             return False
 
+        _logger.debug("Deleting GCP instance %s", instance.name)
+
         operation = self._instances.delete(
             project=self.config.project,
             zone=self.config.zone,
@@ -192,6 +222,7 @@ class GCPCompute:
         )
 
         operation.result()
+        _logger.debug("GCP instance deletion operation completed for %s", instance.name)
 
         return True
 
@@ -203,4 +234,3 @@ class GCPCompute:
             return False
 
         return self.delete_instance(instance)
-

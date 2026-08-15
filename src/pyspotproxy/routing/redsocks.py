@@ -9,6 +9,7 @@ import signal
 from pathlib import Path
 
 from ..config import RedsocksConfig, TunnelConfig
+from ..diagnostics import format_command
 from ..runtime import RuntimeError, get_runtime_paths
 
 
@@ -103,6 +104,15 @@ redsocks {{
             ) from e
 
         config_content = self._generate_config()
+        _logger.debug(
+            "Redsocks decision: starting listener=%s:%s upstream_socks=%s:%s config=%s",
+            self._config.bind_host,
+            self._config.bind_port,
+            self._tunnel_config.bind_host,
+            self._tunnel_config.bind_port,
+            self._config_path,
+        )
+        _logger.debug("Generated redsocks configuration:\n%s", config_content)
         try:
             self._config_path.write_text(config_content)
         except PermissionError as e:
@@ -120,8 +130,10 @@ redsocks {{
         os.close(stderr_fd)
 
         try:
+            command = ["redsocks", "-c", str(self._config_path)]
+            _logger.debug("Executing: %s", format_command(command))
             self._process = subprocess.Popen(
-                ["redsocks", "-c", str(self._config_path)],
+                command,
                 stdout=subprocess.DEVNULL,
                 stderr=stderr_fd,
             )
@@ -138,6 +150,8 @@ redsocks {{
                 f"Failed to start redsocks: {e}"
             ) from e
 
+        _logger.debug("Redsocks process started pid=%s", self._process.pid)
+
     def stop(self) -> None:
         """Stop redsocks process."""
         pid = self._process.pid if self._process is not None else self._read_pid()
@@ -147,6 +161,8 @@ redsocks {{
         if self._process is None and not self._is_owned_pid(pid):
             _logger.warning("Refusing to stop foreign redsocks process %s", pid)
             return
+
+        _logger.debug("Stopping pyspotproxy-owned redsocks pid=%s", pid)
 
         try:
             os.kill(pid, signal.SIGTERM)
@@ -184,7 +200,14 @@ redsocks {{
                 self._config.bind_host,
                 self._config.bind_port,
             ))
-            return result == 0
+            listening = result == 0
+            _logger.debug(
+                "Redsocks listener %s:%s listening=%s",
+                self._config.bind_host,
+                self._config.bind_port,
+                listening,
+            )
+            return listening
         finally:
             sock.close()
 

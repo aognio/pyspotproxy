@@ -1,3 +1,4 @@
+import logging
 import time
 
 from fabric import Connection
@@ -5,6 +6,9 @@ from invoke.exceptions import UnexpectedExit
 
 from ..config import SSHConfig
 from .models import SSHStatus
+
+
+_logger = logging.getLogger(__name__)
 
 
 class SSHConnectionError(Exception):
@@ -20,6 +24,13 @@ class SSHProvisioner:
         self._config = config
 
     def connection(self, host: str) -> Connection:
+        _logger.debug(
+            "Preparing SSH connection user=%s host=%s port=%s key=%s",
+            self._config.username,
+            host,
+            self._config.port,
+            self._config.private_key,
+        )
         return Connection(
             host=host,
             user=self._config.username,
@@ -30,17 +41,26 @@ class SSHProvisioner:
         )
 
     def test(self, host: str) -> SSHStatus:
+        _logger.debug("Checking SSH connectivity to %s@%s", self._config.username, host)
         try:
             conn = self.connection(host)
             result = conn.run("echo pyspotproxy-ready", hide=True)
+            _logger.debug("SSH connectivity check reachable=%s", result.ok)
             return SSHStatus(reachable=(result.ok))
-        except Exception:
+        except Exception as exc:
+            _logger.debug("SSH connectivity check failed: %s", exc)
             return SSHStatus(reachable=False)
 
     def wait_until_ready(self, host: str) -> None:
         timeout = self._config.ready_timeout
         retry_interval = self._config.retry_interval
         elapsed = 0
+        _logger.debug(
+            "Waiting up to %ss for SSH readiness host=%s retry_interval=%ss",
+            timeout,
+            host,
+            retry_interval,
+        )
 
         while elapsed < timeout:
             if self.test(host).reachable:

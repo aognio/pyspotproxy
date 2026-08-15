@@ -1,6 +1,7 @@
 """Listener and process inspection for doctor diagnostics."""
 
 import os
+import logging
 import subprocess
 from pathlib import Path
 from typing import Protocol
@@ -15,6 +16,9 @@ from .models import (
 )
 
 
+_logger = logging.getLogger(__name__)
+
+
 class PrivilegeEscalator(Protocol):
     """Protocol for running commands with elevated privileges."""
 
@@ -27,6 +31,7 @@ class SudoPrivilegeEscalator:
     """Runs commands using sudo -n (non-interactive)."""
 
     def run(self, cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
+        _logger.debug("Executing privileged command: %s", cmd)
         return subprocess.run(
             ["sudo", "-n"] + cmd,
             capture_output=True,
@@ -91,6 +96,7 @@ class ListenerInspector:
         """Attempt to inspect using ss command."""
         try:
             cmd = ["ss", "-tlnp", f"sport = :{port}"]
+            _logger.debug("Inspecting listener with: %s", cmd)
             if privileged and self._privileger:
                 result = self._privileger.run(cmd, check=False)
             else:
@@ -102,6 +108,7 @@ class ListenerInspector:
                 )
 
             if result.returncode != 0:
+                _logger.debug("Listener inspection exit code=%s stderr=%s", result.returncode, result.stderr)
                 return None
 
             listener = self._parse_ss_output(result.stdout, host, port)

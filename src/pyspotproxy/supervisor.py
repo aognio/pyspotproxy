@@ -66,6 +66,7 @@ class Supervisor:
         self._started.set()
 
         _logger.info("Supervisor starting, interval=%ds", self._interval)
+        _logger.debug("Supervisor started pid=%s", os.getpid())
         self._write_pid()
 
         if console:
@@ -75,7 +76,7 @@ class Supervisor:
         try:
             while self._running.is_set():
                 iteration += 1
-                _logger.debug("Supervisor iteration %d", iteration)
+                _logger.debug("Reconciliation pass #%d", iteration)
 
                 try:
                     result = self._reconciler.reconcile_full(enable_routing=True)
@@ -93,6 +94,10 @@ class Supervisor:
                     self._exit_code = 1
 
                 startup_fd = None
+                _logger.debug(
+                    "Sleeping %ss before next reconciliation pass",
+                    max(0, self._interval),
+                )
                 self._wait_for_interval()
         finally:
             _logger.info("Supervisor stopping cleanly")

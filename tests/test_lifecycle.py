@@ -16,7 +16,12 @@ def make_config() -> Config:
     config.monitoring.interval = 5
     config.routing.redsocks = SimpleNamespace(bind_host="127.0.0.1", bind_port=12345)
     config.tunnel = SimpleNamespace(bind_host="127.0.0.1", bind_port=1080)
-    config.ssh = SimpleNamespace()
+    config.ssh = SimpleNamespace(
+        private_key="/tmp/private",
+        public_key="/tmp/public",
+        username="testuser",
+        port=22,
+    )
     config.cloud.gcp.instance.name = "spotproxy-vm"
     return config
 
@@ -26,6 +31,28 @@ def test_status_is_registered_as_a_top_level_command(monkeypatch) -> None:
     args = parse_args()
     assert args.command == "status"
 
+
+def test_verbose_global_option_and_short_alias(monkeypatch) -> None:
+    monkeypatch.setattr("sys.argv", ["pyspotproxy", "--verbose", "status"])
+    assert parse_args().verbose is True
+    monkeypatch.setattr("sys.argv", ["pyspotproxy", "-v", "status"])
+    assert parse_args().verbose is True
+
+
+def test_doctor_diagnose_creates_compute_adapter() -> None:
+    config = make_config()
+    console = MagicMock()
+    report = MagicMock(healthy=True)
+
+    with patch("pyspotproxy.main.GCPCompute") as compute_type:
+        with patch("pyspotproxy.main.Doctor") as doctor_type:
+            doctor_type.return_value.diagnose.return_value = report
+            with patch("pyspotproxy.main._render_report"):
+                from pyspotproxy.main import doctor_diagnose
+
+                doctor_diagnose(config, console)
+
+    compute_type.assert_called_once_with(config.cloud.gcp)
 
 def test_foreground_start_uses_run_supervisor_without_forking() -> None:
     config = make_config()

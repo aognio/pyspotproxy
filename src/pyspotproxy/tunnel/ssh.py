@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..config import SSHConfig, TunnelConfig
+from ..diagnostics import format_command, truncate_output
 from ..runtime import (
     TunnelMetadata,
     get_runtime_paths,
@@ -95,14 +96,14 @@ class SSHTunnel:
         cmd = self._build_command(host)
 
         _logger.debug(
-            "Starting SSH dynamic tunnel: %s -i %s -N -D %s:%d %s@%s",
-            cmd[0],
-            cmd[2],
+            "Starting temporary SSH SOCKS tunnel bind=%s:%s target=%s@%s key=%s",
             self._config.bind_host,
             self._config.bind_port,
             self._ssh_config.username,
             host,
+            self._ssh_config.private_key,
         )
+        _logger.debug("Executing: %s", format_command(cmd))
 
         stderr_fd, self._stderr_file = tempfile.mkstemp(suffix=".stderr")
         try:
@@ -169,7 +170,7 @@ class SSHTunnel:
         lines = []
         lines.append(f"Exit code    {exit_code}")
         if stderr:
-            first_line = stderr.split("\n")[0][:200]
+            first_line = truncate_output(stderr.split("\n")[0])[:200]
             lines.append(f"Error       {first_line}")
 
         return "\n  ".join(lines)
@@ -181,6 +182,7 @@ class SSHTunnel:
         while time.monotonic() - start < timeout:
             if not self.is_running():
                 error_detail = self._format_process_error()
+                _logger.debug("SSH tunnel process exited: %s", error_detail)
                 raise TunnelError(
                     f"SSH process exited before tunnel was ready\n"
                     f"  {error_detail}"
@@ -345,7 +347,11 @@ class ManagedTunnel:
 
         if info.running and info.owned_by_spotproxy:
             if info.target_ip == public_ip:
-                _logger.debug("Tunnel already running to %s", public_ip)
+                _logger.debug(
+                    "Tunnel healthy; no restart required pid=%s target_ip=%s",
+                    info.pid,
+                    public_ip,
+                )
                 return
             else:
                 self.stop()
@@ -371,6 +377,15 @@ class ManagedTunnel:
         ]
 
         _logger.info("Starting persistent tunnel to %s (%s)", host, public_ip)
+        _logger.debug(
+            "Persistent tunnel bind=%s:%s target=%s@%s key=%s",
+            self._config.bind_host,
+            self._config.bind_port,
+            self._ssh_config.username,
+            host,
+            self._ssh_config.private_key,
+        )
+        _logger.debug("Executing: %s", format_command(cmd))
 
         try:
             proc = subprocess.Popen(
@@ -384,11 +399,15 @@ class ManagedTunnel:
         time.sleep(0.5)
 
         if proc.poll() is not None:
+            _logger.debug("SSH tunnel exited immediately with code %s", proc.returncode)
             raise TunnelError("Tunnel process exited immediately")
 
         if not self._is_port_listening():
             proc.terminate()
+            _logger.debug("SSH tunnel PID %s did not open SOCKS listener", proc.pid)
             raise TunnelError("Tunnel failed to start listening")
+
+        _logger.debug("Persistent SSH tunnel ready pid=%s", proc.pid)
 
         metadata = TunnelMetadata(
             pid=proc.pid,

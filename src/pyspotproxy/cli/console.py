@@ -20,10 +20,12 @@ class CLIConsole:
         style: str = "unicode",
         monochrome: bool = False,
         animations: bool = True,
+        verbose: bool = False,
     ) -> None:
         self._style = style
         self._monochrome = monochrome
         self._animations = animations
+        self._verbose = verbose
         self._symbols = Symbols.get(style)
         self._theme = Styles.get_theme(monochrome)
 
@@ -65,6 +67,11 @@ class CLIConsole:
     def detail(self, message: str) -> None:
         """Print detail/secondary message."""
         self._console.print(f"[secondary]{message}[/secondary]")
+
+    def debug(self, message: str) -> None:
+        """Print a diagnostic message only in verbose mode."""
+        if self._verbose:
+            self._console.print(f"[secondary]\\[debug] {message}[/secondary]")
 
     def operation(self, message: str) -> None:
         """Print operation in progress message."""

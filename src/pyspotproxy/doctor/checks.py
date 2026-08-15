@@ -734,13 +734,13 @@ class ManagedTunnelHealthCheck(Check):
                 public_key=ctx.ssh_public_key,
                 username=ctx.ssh_username,
                 port=ctx.ssh_port,
-                connect_timeout=10,
-                server_alive_interval=15,
-                server_alive_count_max=3,
             )
             tunnel_config = TunnelConfig(
                 bind_host=ctx.tunnel_bind_host,
                 bind_port=ctx.tunnel_bind_port,
+                connect_timeout=10,
+                server_alive_interval=15,
+                server_alive_count_max=3,
             )
 
             managed = ManagedTunnel(ssh_config, tunnel_config)

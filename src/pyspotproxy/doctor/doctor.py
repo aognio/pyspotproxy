@@ -1,6 +1,7 @@
 """Main Doctor class for system diagnostics and repair."""
 
 import platform
+import logging
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,9 @@ from .models import (
     PackageManager,
     RedsocksState,
 )
+
+
+_logger = logging.getLogger(__name__)
 
 
 class PrivilegeEscalator(Protocol):
@@ -165,10 +169,18 @@ class Doctor:
         results: list[DoctorCheck] = []
 
         for check in checks:
+            _logger.debug("Running doctor check: %s", check.name)
             try:
                 result = check.run(self._ctx)
                 results.append(result)
+                _logger.debug(
+                    "Doctor check result name=%s status=%s message=%s",
+                    result.name,
+                    result.status.value,
+                    result.message,
+                )
             except Exception as e:
+                _logger.debug("Doctor check raised name=%s error=%s", check.name, e)
                 results.append(DoctorCheck(
                     name=check.name,
                     category=check.category,

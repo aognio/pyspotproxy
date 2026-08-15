@@ -82,6 +82,7 @@ class Reconciler:
 
         This is the observation step — it never modifies anything.
         """
+        _logger.debug("Inspecting current SpotProxy system state")
         vm_state = self._inspect_vm()
         tunnel_state = self._inspect_tunnel(vm_state)
         redsocks_state = self._inspect_redsocks()
@@ -94,6 +95,16 @@ class Reconciler:
         )
         if operational == OperationalState.HEALTHY and not supervisor_running:
             operational = OperationalState.DEGRADED
+
+        _logger.debug(
+            "Inspection complete operational=%s supervisor_running=%s vm=%s tunnel=%s redsocks=%s routing=%s",
+            operational.value,
+            supervisor_running,
+            vm_state.state.value,
+            tunnel_state.state.value,
+            redsocks_state.state.value,
+            routing_state.state.value,
+        )
 
         return SystemState(
             operational=operational,
@@ -108,6 +119,7 @@ class Reconciler:
     def _inspect_vm(self) -> VmState:
         """Inspect Spot VM state."""
         name = self._config.cloud.gcp.instance.name
+        _logger.debug("VM inspection started name=%s", name)
         try:
             instance = self._compute.get_instance(name)
             if not instance:
@@ -121,12 +133,25 @@ class Reconciler:
                 public_ip=health.public_ip,
                 state=ComponentState.HEALTHY if health.running else ComponentState.FAILED,
             )
-        except Exception:
+        except Exception as exc:
+            _logger.debug("VM inspection failed: %s", exc)
             return VmState(state=ComponentState.FAILED)
 
     def _inspect_tunnel(self, vm_state: VmState) -> TunnelComponentState:
         """Inspect SOCKS tunnel state."""
+        _logger.debug(
+            "Tunnel inspection endpoint=%s:%s",
+            self._config.tunnel.bind_host,
+            self._config.tunnel.bind_port,
+        )
         info = self._managed_tunnel.status()
+        _logger.debug(
+            "Tunnel inspection running=%s owned=%s pid=%s target_ip=%s",
+            info.running,
+            info.owned_by_spotproxy,
+            info.pid,
+            info.target_ip,
+        )
         if not info.running:
             return TunnelComponentState(state=ComponentState.MISSING)
         healthy = info.owned_by_spotproxy
@@ -155,6 +180,11 @@ class Reconciler:
 
     def _inspect_redsocks(self) -> RedsocksComponentState:
         """Inspect redsocks state."""
+        _logger.debug(
+            "Redsocks inspection endpoint=%s:%s",
+            self._config.routing.redsocks.bind_host,
+            self._config.routing.redsocks.bind_port,
+        )
         listening = self._redsocks.is_listening()
         return RedsocksComponentState(
             running=listening,
@@ -164,6 +194,7 @@ class Reconciler:
 
     def _inspect_routing(self) -> RoutingComponentState:
         """Inspect nftables routing state."""
+        _logger.debug("Routing inspection started")
         active = self._router.is_active()
         if not active:
             return RoutingComponentState(state=ComponentState.MISSING)
@@ -173,7 +204,9 @@ class Reconciler:
             try:
                 uid = self._router._get_uid(username)
                 config_uids.append(uid)
+                _logger.debug("Configured user resolved username=%s uid=%s", username, uid)
             except ValueError:
+                _logger.debug("Configured user could not be resolved username=%s", username)
                 pass
         return RoutingComponentState(
             active=active,
@@ -207,6 +240,7 @@ class Reconciler:
 
         if not instance:
             _logger.info("VM does not exist, provisioning...")
+            _logger.debug("VM decision: provision missing instance name=%s", name)
             public_key = self._config.ssh.public_key.read_text().strip()
             instance = self._compute.create_instance(
                 ssh_username=self._config.ssh.username,
@@ -217,15 +251,19 @@ class Reconciler:
 
         if not health.running:
             _logger.info("VM is stopped, starting...")
+            _logger.debug("VM decision: start existing stopped instance name=%s", name)
             self._compute.start_instance(instance)
             health = self._compute.health_by_instance_name(name)
 
         if not health.public_ip:
             raise ReconciliationError("VM has no public IP after provisioning")
 
-        if not self._ssh_provisioner.test(health.public_ip).reachable:
+        ssh_status = self._ssh_provisioner.test(health.public_ip)
+        if not ssh_status.reachable:
             _logger.info("Waiting for SSH to become reachable...")
             self._ssh_provisioner.wait_until_ready(health.public_ip)
+        else:
+            _logger.debug("SSH reachable; no wait required")
 
         _logger.info("VM ready at %s", health.public_ip)
         return ReconciliationResult(
@@ -278,6 +316,7 @@ class Reconciler:
             )
 
         _logger.info("Starting tunnel to %s", current_ip)
+        _logger.debug("Tunnel decision: create or replace persistent tunnel")
         try:
             self._managed_tunnel.start(health.public_ip, current_ip)
         except TunnelError as e:
@@ -301,6 +340,8 @@ class Reconciler:
         if not self._managed_tunnel.check()[0]:
             raise ProxyPathError("Tunnel is not healthy")
 
+        _logger.debug("Proxy decision: verify SOCKS path and exit IP")
+
         checker = ProxyChecker(self._config.proxy, self._config.tunnel)
         result = checker.check(health.public_ip)
 
@@ -323,8 +364,10 @@ class Reconciler:
     def reconcile_redsocks(self) -> ReconciliationResult:
         """Ensure redsocks is running and listening."""
         if self._redsocks.is_listening():
+            _logger.debug("Redsocks already listening; no action required")
             return ReconciliationResult(success=True, message="redsocks already running")
 
+        _logger.debug("Redsocks decision: start missing listener")
         try:
             self._redsocks.start()
         except RedsocksError as e:
@@ -350,10 +393,12 @@ class Reconciler:
             try:
                 uid = self._router._get_uid(username)
                 config_uids.append(uid)
+                _logger.debug("Routing user %s -> UID %s", username, uid)
             except ValueError as e:
                 _logger.warning("Skipping invalid user %s: %s", username, e)
 
         if not enable_routing:
+            _logger.debug("Routing decision: disabled by safety/state request")
             if self._router.is_active():
                 _logger.info("Disabling routing...")
                 self._router.disable()
@@ -363,11 +408,17 @@ class Reconciler:
             current_uids = set(self._router.get_runtime_uids())
             desired_uids = set(config_uids)
             if current_uids == desired_uids:
+                _logger.debug("Routing state matches desired state; no action required")
                 return ReconciliationResult(
                     success=True,
                     message=f"Routing active with {len(config_uids)} users",
                 )
             _logger.info("Updating routing set...")
+            _logger.debug(
+                "Routing state differs current_uids=%s desired_uids=%s",
+                sorted(current_uids),
+                sorted(desired_uids),
+            )
 
         try:
             self._router.enable(
@@ -390,6 +441,7 @@ class Reconciler:
             enable_routing: Whether to enable routing. Set to False when proxy
                            path is unhealthy to avoid black-holing configured users.
         """
+        _logger.debug("Reconciliation pass started enable_routing=%s", enable_routing)
         self.reconcile_vm()
         self.reconcile_tunnel()
 
@@ -412,6 +464,7 @@ class Reconciler:
             raise
         self.reconcile_routing(enable_routing=enable_routing)
 
+        _logger.debug("Reconciliation pass completed successfully")
         return ReconciliationResult(success=True, message="Full reconciliation complete")
 
     def _read_supervisor_pid(self) -> int | None:

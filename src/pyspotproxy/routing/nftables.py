@@ -1,7 +1,13 @@
 """nftables router for transparent proxying."""
 
 import pwd
+import logging
 import subprocess
+
+from ..diagnostics import format_command, truncate_output
+
+
+_logger = logging.getLogger(__name__)
 
 
 class NftablesError(Exception):
@@ -33,7 +39,8 @@ class NftablesRouter:
     ) -> subprocess.CompletedProcess:
         """Run nft command with sudo -n (non-interactive)."""
         cmd = ["sudo", "-n", "nft"] + args
-        return subprocess.run(
+        _logger.debug("Executing: %s", format_command(cmd))
+        result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
@@ -41,6 +48,13 @@ class NftablesRouter:
             input=input_text,
             timeout=self.NFT_TIMEOUT,
         )
+        _logger.debug(
+            "nft exit code=%s stdout=%s stderr=%s",
+            result.returncode,
+            truncate_output(result.stdout),
+            truncate_output(result.stderr),
+        )
+        return result
 
     def _get_uid(self, username: str) -> int:
         """Resolve username to UID."""
@@ -60,7 +74,9 @@ class NftablesRouter:
         """Check if the SpotProxy table exists."""
         try:
             result = self._run(["list", "table", "ip", self.TABLE_NAME], check=False)
-            return result.returncode == 0
+            exists = result.returncode == 0
+            _logger.debug("nftables table %s exists=%s", self.TABLE_NAME, exists)
+            return exists
         except subprocess.TimeoutExpired:
             return False
 
@@ -73,7 +89,9 @@ class NftablesRouter:
                 ["list", "set", "ip", self.TABLE_NAME, self.SET_NAME],
                 check=False,
             )
-            return result.returncode == 0
+            exists = result.returncode == 0
+            _logger.debug("nftables set %s exists=%s", self.SET_NAME, exists)
+            return exists
         except subprocess.TimeoutExpired:
             return False
 
@@ -112,6 +130,13 @@ class NftablesRouter:
             redsocks_port: Local redsocks redirect port
         """
         script = self._generate_ruleset(uids, ports, redsocks_port)
+        _logger.debug(
+            "Reconciling nftables users=%s ports=%s redsocks_port=%s",
+            uids,
+            ports,
+            redsocks_port,
+        )
+        _logger.debug("Applying nftables transaction:\n%s", script)
 
         try:
             validate_result = subprocess.run(
@@ -120,6 +145,11 @@ class NftablesRouter:
                 capture_output=True,
                 text=True,
                 timeout=self.NFT_TIMEOUT,
+            )
+            _logger.debug(
+                "nft validation exit code=%s stderr=%s",
+                validate_result.returncode,
+                truncate_output(validate_result.stderr),
             )
             if validate_result.returncode != 0:
                 raise NftablesError(f"nft validation failed:\n\n{validate_result.stderr}")
@@ -130,6 +160,11 @@ class NftablesRouter:
                 capture_output=True,
                 text=True,
                 timeout=self.NFT_TIMEOUT,
+            )
+            _logger.debug(
+                "nft apply exit code=%s stderr=%s",
+                apply_result.returncode,
+                truncate_output(apply_result.stderr),
             )
             if apply_result.returncode != 0:
                 raise NftablesError(f"nft apply failed:\n\n{apply_result.stderr}")

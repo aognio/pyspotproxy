@@ -21,6 +21,7 @@ class RuntimePaths(NamedTuple):
     tunnel_meta: Path
     supervisor_pid: Path
     supervisor_lock: Path
+    supervisor_log: Path
 
 
 class RuntimeError(Exception):
@@ -170,6 +171,7 @@ def get_runtime_paths(env: dict[str, str] | None = None) -> RuntimePaths:
         tunnel_meta=runtime_dir / "tunnel.json",
         supervisor_pid=runtime_dir / "supervisor.pid",
         supervisor_lock=runtime_dir / "supervisor.lock",
+        supervisor_log=runtime_dir / "pyspotproxy.log",
     )
 
 
