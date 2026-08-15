@@ -1,0 +1,19 @@
+[project]
+name = "spotproxy-tools-python"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Antonio Ognio", email = "aognio@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "google-cloud-compute>=1.50.0",
+]
+
+[project.scripts]
+spotproxy-tools-python = "spotproxy_tools_python:main"
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"

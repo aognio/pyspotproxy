@@ -1,0 +1,13 @@
+[cloud.gcp]
+project = "project-26668933-7896-4413-aa5"
+zone = "us-central1-a"
+region = "us-central1"
+
+[cloud.gcp.instance]
+name = "spotproxy-test"
+machine_type = "e2-micro"
+image_project = "ubuntu-os-cloud"
+image_family = "ubuntu-2404-lts-amd64"
+disk_size_gb = 10
+disk_type = "pd-standard"
+spot = true
