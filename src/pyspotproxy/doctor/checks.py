@@ -39,6 +39,9 @@ class CheckContext:
     routing_users: tuple[str, ...]
     routing_ports: tuple[int, ...]
     redsocks_config_path: str = "/run/pyspotproxy/redsocks.conf"
+    vm_public_ip: str | None = None
+    ssh_username: str = "root"
+    ssh_port: int = 22
 
 
 class Check:
@@ -710,5 +713,91 @@ def get_all_checks(ctx: CheckContext) -> list[Check]:
     checks.append(SOCKSPortCheck())
     checks.append(RedsocksPortCheck())
     checks.append(RoutingPortsCheck(ctx.routing_ports))
+    checks.append(ManagedTunnelHealthCheck())
 
     return checks
+
+
+class ManagedTunnelHealthCheck(Check):
+    """Check if the managed persistent tunnel is healthy."""
+
+    def __init__(self) -> None:
+        super().__init__("Tunnel", "Routing")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        try:
+            from ..tunnel.ssh import ManagedTunnel
+            from ..config import SSHConfig, TunnelConfig
+
+            ssh_config = SSHConfig(
+                private_key=ctx.ssh_private_key,
+                public_key=ctx.ssh_public_key,
+                username=ctx.ssh_username,
+                port=ctx.ssh_port,
+                connect_timeout=10,
+                server_alive_interval=15,
+                server_alive_count_max=3,
+            )
+            tunnel_config = TunnelConfig(
+                bind_host=ctx.tunnel_bind_host,
+                bind_port=ctx.tunnel_bind_port,
+            )
+
+            managed = ManagedTunnel(ssh_config, tunnel_config)
+            info = managed.status()
+
+            if info.running:
+                if info.owned_by_spotproxy:
+                    msg = f"running (PID {info.pid})"
+                    if info.target_host:
+                        msg += f" -> {info.target_host}"
+                    if info.target_ip:
+                        msg += f" ({info.target_ip})"
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.OK,
+                        message=msg,
+                        fixable=False,
+                    )
+                else:
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.ERROR,
+                        message=f"Port occupied by unknown process (PID {info.pid}), not managed by spotproxy",
+                        fixable=False,
+                    )
+            else:
+                if ctx.vm_public_ip:
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.WARNING,
+                        message="Tunnel not running",
+                        fixable=True,
+                    )
+                return DoctorCheck(
+                    name=self.name,
+                        category=self.category,
+                    status=DoctorCheckStatus.WARNING,
+                    message="Tunnel not running (VM IP unknown — run 'doctor fix' with cloud config)",
+                    fixable=False,
+                )
+
+        except ImportError:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.WARNING,
+                message="Tunnel subsystem unavailable",
+                fixable=False,
+            )
+        except Exception as e:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"Check failed: {e}",
+                fixable=False,
+            )

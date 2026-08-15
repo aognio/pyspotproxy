@@ -47,6 +47,7 @@ class HelpFormatter:
         self._console.print("  [run]monitor[/run]            [secondary]Continuously monitor the Spot VM[/secondary]")
         self._console.print("  [run]proxy-check[/run]        [secondary]Verify traffic through the SOCKS proxy[/secondary]")
         self._console.print("  [run]route[/run]              [secondary]Manage transparent routing[/secondary]")
+        self._console.print("  [run]tunnel[/run]            [secondary]Manage persistent SOCKS tunnel[/secondary]")
         self._console.print("  [run]doctor[/run]             [secondary]Diagnose and repair prerequisites[/secondary]")
         self._console.print("  [run]destroy[/run]            [secondary]Destroy the Spot VM[/secondary]")
         self._console.print()
@@ -98,12 +99,12 @@ class HelpFormatter:
         self._console.print("  pyspotproxy route enable")
         self._console.print()
         self._console.print("  This command:")
+        self._console.print("  • Starts the managed tunnel if the VM is running")
         self._console.print("  • Starts redsocks on the configured local port")
         self._console.print("  • Configures nftables to redirect traffic from routed users")
-        self._console.print("  • Requires the SOCKS tunnel to be running")
         self._console.print()
         self._console.print("[secondary]Prerequisites[/secondary]")
-        self._console.print("  • SOCKS tunnel must be active (run: pyspotproxy proxy-check)")
+        self._console.print("  • VM must be provisioned (run: pyspotproxy provision)")
         self._console.print("  • Routed users must exist on the system")
         self._console.print("  • redsocks must be installed")
         self._console.print()
@@ -198,6 +199,108 @@ class HelpFormatter:
         self._console.print("  [secondary]pyspotproxy doctor fix[/secondary]")
         self._console.print()
 
+    def print_tunnel_help(self) -> None:
+        """Print help for tunnel subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy tunnel[/bold]")
+        self._console.print()
+        self._console.print("  Manage the persistent SOCKS tunnel for transparent routing.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy tunnel <command>")
+        self._console.print()
+        self._console.print("[secondary]Commands[/secondary]")
+        self._console.print("  [run]status[/run]             [secondary]Show current tunnel status[/secondary]")
+        self._console.print("  [run]check[/run]             [secondary]Test tunnel health[/secondary]")
+        self._console.print("  [run]start[/run]             [secondary]Start persistent tunnel[/secondary]")
+        self._console.print("  [run]stop[/run]              [secondary]Stop persistent tunnel[/secondary]")
+        self._console.print("  [run]restart[/run]           [secondary]Restart tunnel[/secondary]")
+        self._console.print()
+        self._console.print("[secondary]Examples[/secondary]")
+        self._console.print("  [secondary]pyspotproxy tunnel[/secondary]")
+        self._console.print("  [secondary]pyspotproxy tunnel status[/secondary]")
+        self._console.print("  [secondary]pyspotproxy tunnel start[/secondary]")
+        self._console.print("  [secondary]pyspotproxy tunnel stop[/secondary]")
+        self._console.print()
+
+    def print_tunnel_status_help(self) -> None:
+        """Print help for tunnel status subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy tunnel status[/bold]")
+        self._console.print()
+        self._console.print("  Show current tunnel status without modifying anything.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy tunnel status")
+        self._console.print()
+        self._console.print("  This is an observational command — it does not create or")
+        self._console.print("  modify the tunnel.")
+        self._console.print()
+
+    def print_tunnel_check_help(self) -> None:
+        """Print help for tunnel check subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy tunnel check[/bold]")
+        self._console.print()
+        self._console.print("  Test existing tunnel health without starting a new one.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy tunnel check")
+        self._console.print()
+        self._console.print("  Exits with error if tunnel is not healthy.")
+        self._console.print()
+
+    def print_tunnel_start_help(self) -> None:
+        """Print help for tunnel start subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy tunnel start[/bold]")
+        self._console.print()
+        self._console.print("  Start a persistent SOCKS tunnel to the Spot VM.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy tunnel start")
+        self._console.print()
+        self._console.print("  This command:")
+        self._console.print("  • Verifies VM exists and is running")
+        self._console.print("  • Verifies SSH is reachable")
+        self._console.print("  • Starts a long-lived SSH SOCKS tunnel")
+        self._console.print("  • Saves tunnel metadata to runtime directory")
+        self._console.print()
+        self._console.print("[secondary]Prerequisites[/secondary]")
+        self._console.print("  • VM must be provisioned (run: pyspotproxy provision)")
+        self._console.print()
+
+    def print_tunnel_stop_help(self) -> None:
+        """Print help for tunnel stop subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy tunnel stop[/bold]")
+        self._console.print()
+        self._console.print("  Stop the pyspotproxy-owned persistent tunnel.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy tunnel stop")
+        self._console.print()
+        self._console.print("  This command:")
+        self._console.print("  • Stops ONLY pyspotproxy-owned tunnel")
+        self._console.print("  • Does NOT stop tunnels owned by other processes")
+        self._console.print()
+
+    def print_tunnel_restart_help(self) -> None:
+        """Print help for tunnel restart subcommand."""
+        self._console.print()
+        self._console.print("[bold]pyspotproxy tunnel restart[/bold]")
+        self._console.print()
+        self._console.print("  Restart the tunnel to the current Spot VM.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy tunnel restart")
+        self._console.print()
+        self._console.print("  This command:")
+        self._console.print("  • Stops the current tunnel")
+        self._console.print("  • Starts a new tunnel to the current VM IP")
+        self._console.print("  • Useful after VM gets a new IP address")
+        self._console.print()
+
     def print_unknown_command(self, path: list[str]) -> None:
         """Print error for unknown command path."""
         sym = self._symbols["failure"]
@@ -223,17 +326,25 @@ HELP_REGISTRY: dict[tuple[str, ...], callable] = {
     ("route", "add"): HelpFormatter().print_route_add_help,
     ("route", "remove"): HelpFormatter().print_route_remove_help,
     ("doctor",): HelpFormatter().print_doctor_help,
+    ("tunnel",): HelpFormatter().print_tunnel_help,
+    ("tunnel", "status"): HelpFormatter().print_tunnel_status_help,
+    ("tunnel", "check"): HelpFormatter().print_tunnel_check_help,
+    ("tunnel", "start"): HelpFormatter().print_tunnel_start_help,
+    ("tunnel", "stop"): HelpFormatter().print_tunnel_stop_help,
+    ("tunnel", "restart"): HelpFormatter().print_tunnel_restart_help,
 }
 
 
 def get_available_commands(path: list[str]) -> list[str]:
     """Get available subcommands for a given path."""
     if not path:
-        return ["provision", "status", "monitor", "proxy-check", "route", "doctor", "destroy", "help"]
+        return ["provision", "status", "monitor", "proxy-check", "route", "tunnel", "doctor", "destroy", "help"]
     if path == ["route"]:
         return ["enable", "disable", "add", "remove"]
     if path == ["doctor"]:
         return ["diagnose", "fix"]
+    if path == ["tunnel"]:
+        return ["status", "check", "start", "stop", "restart"]
     return []
 
 

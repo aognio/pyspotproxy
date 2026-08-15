@@ -1,24 +1,58 @@
+"""Persistent SSH tunnel manager for SpotProxy.
+
+This module provides a managed persistent SSH SOCKS tunnel that survives
+the command that created it.
+"""
+
 import logging
 import os
+import signal
 import socket
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from ..config import SSHConfig, TunnelConfig
+from ..runtime import (
+    TunnelMetadata,
+    get_runtime_paths,
+    save_tunnel_metadata,
+    load_tunnel_metadata,
+    clear_tunnel_metadata,
+)
 from .models import TunnelStatus
 
 
 _logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class TunnelInfo:
+    """Information about a managed tunnel."""
+    running: bool
+    pid: int | None
+    target_host: str | None
+    target_ip: str | None
+    bind_host: str
+    bind_port: int
+    owned_by_spotproxy: bool
+    process_info: str | None
+
+
 class TunnelError(Exception):
-    """Raised when SSH tunnel fails."""
+    """Raised when tunnel operation fails."""
     pass
 
 
 class SSHTunnel:
+    """Manages SSH SOCKS tunnels for SpotProxy.
+
+    Supports both temporary (context manager) and persistent (managed) modes.
+    """
+
     def __init__(
         self,
         ssh_config: SSHConfig,
@@ -174,6 +208,8 @@ class SSHTunnel:
 
 
 class SSHTunnelContext:
+    """Context manager for temporary tunnels."""
+
     def __init__(self, tunnel: SSHTunnel, host: str) -> None:
         self._tunnel = tunnel
         self._host = host
@@ -185,3 +221,206 @@ class SSHTunnelContext:
 
     def __exit__(self, *args: object) -> None:
         self._tunnel.stop()
+
+
+class ManagedTunnel:
+    """Manages persistent SSH tunnels that survive command completion.
+
+    Uses runtime directory to persist tunnel metadata across invocations.
+    """
+
+    def __init__(
+        self,
+        ssh_config: SSHConfig,
+        tunnel_config: TunnelConfig,
+    ) -> None:
+        self._ssh_config = ssh_config
+        self._config = tunnel_config
+
+    def _is_port_listening(self) -> bool:
+        """Check if the SOCKS port is listening."""
+        try:
+            with socket.create_connection(
+                (self._config.bind_host, self._config.bind_port),
+                timeout=1,
+            ):
+                return True
+        except (ConnectionRefusedError, OSError):
+            return False
+
+    def _get_process_info(self, pid: int) -> str | None:
+        """Get process command line info."""
+        try:
+            result = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "cmd="],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                return result.stdout.strip()
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pass
+        return None
+
+    def _get_tunnel_info(self) -> TunnelInfo:
+        """Get information about the current tunnel state."""
+        metadata = load_tunnel_metadata()
+
+        if metadata is None:
+            return TunnelInfo(
+                running=False,
+                pid=None,
+                target_host=None,
+                target_ip=None,
+                bind_host=self._config.bind_host,
+                bind_port=self._config.bind_port,
+                owned_by_spotproxy=False,
+                process_info=None,
+            )
+
+        pid = metadata.pid
+
+        if self._is_port_listening():
+            owned = self._get_process_info(pid) is not None
+            return TunnelInfo(
+                running=True,
+                pid=pid,
+                target_host=metadata.target_host,
+                target_ip=metadata.target_ip,
+                bind_host=self._config.bind_host,
+                bind_port=self._config.bind_port,
+                owned_by_spotproxy=owned,
+                process_info=self._get_process_info(pid),
+            )
+
+        clear_tunnel_metadata()
+        return TunnelInfo(
+            running=False,
+            pid=None,
+            target_host=None,
+            target_ip=None,
+            bind_host=self._config.bind_host,
+            bind_port=self._config.bind_port,
+            owned_by_spotproxy=False,
+            process_info=None,
+        )
+
+    def status(self) -> TunnelInfo:
+        """Get current tunnel status without modifying anything."""
+        return self._get_tunnel_info()
+
+    def check(self, expected_ip: str | None = None) -> tuple[bool, str | None]:
+        """Check if tunnel is healthy and optionally verify exit IP.
+
+        Returns (healthy, observed_ip or None).
+        """
+        info = self._get_tunnel_info()
+
+        if not info.running:
+            return False, None
+
+        if expected_ip and info.target_ip != expected_ip:
+            return False, info.target_ip
+
+        return True, info.target_ip
+
+    def start(self, host: str, public_ip: str) -> None:
+        """Start a persistent tunnel to the specified host."""
+        info = self._get_tunnel_info()
+
+        if info.running and info.owned_by_spotproxy:
+            if info.target_ip == public_ip:
+                _logger.debug("Tunnel already running to %s", public_ip)
+                return
+            else:
+                self.stop()
+                time.sleep(1)
+
+        if self._is_port_listening():
+            raise TunnelError(
+                f"Port {self._config.bind_port} is occupied by another process"
+            )
+
+        cmd = [
+            "ssh",
+            "-i", str(self._ssh_config.private_key),
+            "-p", str(self._ssh_config.port),
+            "-N",
+            "-D", f"{self._config.bind_host}:{self._config.bind_port}",
+            "-o", "BatchMode=yes",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", f"ConnectTimeout={self._config.connect_timeout}",
+            "-o", f"ServerAliveInterval={self._config.server_alive_interval}",
+            "-o", f"ServerAliveCountMax={self._config.server_alive_count_max}",
+            f"{self._ssh_config.username}@{host}",
+        ]
+
+        _logger.info("Starting persistent tunnel to %s (%s)", host, public_ip)
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as e:
+            raise TunnelError(f"Failed to start tunnel: {e}") from e
+
+        time.sleep(0.5)
+
+        if proc.poll() is not None:
+            raise TunnelError("Tunnel process exited immediately")
+
+        if not self._is_port_listening():
+            proc.terminate()
+            raise TunnelError("Tunnel failed to start listening")
+
+        metadata = TunnelMetadata(
+            pid=proc.pid,
+            target_host=host,
+            target_ip=public_ip,
+            bind_host=self._config.bind_host,
+            bind_port=self._config.bind_port,
+            created_at=datetime.now().isoformat(),
+        )
+        save_tunnel_metadata(metadata)
+
+    def stop(self) -> None:
+        """Stop the pyspotproxy-owned tunnel."""
+        info = self._get_tunnel_info()
+
+        if not info.running:
+            clear_tunnel_metadata()
+            return
+
+        if not info.owned_by_spotproxy:
+            _logger.warning("Cannot stop tunnel: not owned by spotproxy (PID %s)", info.pid)
+            raise TunnelError(
+                f"Port {self._config.bind_port} is occupied by process {info.pid}, "
+                "not owned by spotproxy"
+            )
+
+        try:
+            os.kill(info.pid, signal.SIGTERM)
+            time.sleep(0.5)
+
+            try:
+                os.kill(info.pid, 0)
+                os.kill(info.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        except PermissionError:
+            raise TunnelError(f"Cannot stop tunnel: permission denied for PID {info.pid}")
+
+        clear_tunnel_metadata()
+
+    def restart(self, host: str, public_ip: str) -> None:
+        """Restart tunnel to the specified host."""
+        try:
+            self.stop()
+        except TunnelError:
+            pass
+        time.sleep(1)
+        self.start(host, public_ip)

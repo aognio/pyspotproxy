@@ -51,6 +51,31 @@ class TestHelpFormatter:
         formatter = HelpFormatter(style="unicode", monochrome=False)
         formatter.print_doctor_help()
 
+    def test_print_tunnel_help(self) -> None:
+        """Should print tunnel help."""
+        formatter = HelpFormatter(style="unicode", monochrome=False)
+        formatter.print_tunnel_help()
+
+    def test_print_tunnel_status_help(self) -> None:
+        """Should print tunnel status help."""
+        formatter = HelpFormatter(style="unicode", monochrome=False)
+        formatter.print_tunnel_status_help()
+
+    def test_print_tunnel_start_help(self) -> None:
+        """Should print tunnel start help."""
+        formatter = HelpFormatter(style="unicode", monochrome=False)
+        formatter.print_tunnel_start_help()
+
+    def test_print_tunnel_stop_help(self) -> None:
+        """Should print tunnel stop help."""
+        formatter = HelpFormatter(style="unicode", monochrome=False)
+        formatter.print_tunnel_stop_help()
+
+    def test_print_tunnel_restart_help(self) -> None:
+        """Should print tunnel restart help."""
+        formatter = HelpFormatter(style="unicode", monochrome=False)
+        formatter.print_tunnel_restart_help()
+
     def test_print_unknown_command(self) -> None:
         """Should print error for unknown command."""
         formatter = HelpFormatter(style="unicode", monochrome=False)
@@ -100,6 +125,26 @@ class TestShowHelp:
         result = show_help(["doctor"], style="unicode", monochrome=False)
         assert result is True
 
+    def test_show_tunnel_help(self) -> None:
+        """Should show tunnel help."""
+        result = show_help(["tunnel"], style="unicode", monochrome=False)
+        assert result is True
+
+    def test_show_tunnel_start_help(self) -> None:
+        """Should show tunnel start help."""
+        result = show_help(["tunnel", "start"], style="unicode", monochrome=False)
+        assert result is True
+
+    def test_show_tunnel_status_help(self) -> None:
+        """Should show tunnel status help."""
+        result = show_help(["tunnel", "status"], style="unicode", monochrome=False)
+        assert result is True
+
+    def test_show_tunnel_stop_help(self) -> None:
+        """Should show tunnel stop help."""
+        result = show_help(["tunnel", "stop"], style="unicode", monochrome=False)
+        assert result is True
+
     def test_show_unknown_command_returns_false(self) -> None:
         """Should return False for unknown command."""
         result = show_help(["nonexistent"], style="unicode", monochrome=False)
@@ -121,6 +166,7 @@ class TestGetAvailableCommands:
         assert "status" in commands
         assert "monitor" in commands
         assert "route" in commands
+        assert "tunnel" in commands
         assert "doctor" in commands
         assert "destroy" in commands
         assert "help" in commands
@@ -138,6 +184,15 @@ class TestGetAvailableCommands:
         commands = get_available_commands(["doctor"])
         assert "diagnose" in commands
         assert "fix" in commands
+
+    def test_tunnel_path_returns_tunnel_commands(self) -> None:
+        """Should return tunnel commands."""
+        commands = get_available_commands(["tunnel"])
+        assert "status" in commands
+        assert "check" in commands
+        assert "start" in commands
+        assert "stop" in commands
+        assert "restart" in commands
 
     def test_unknown_path_returns_empty(self) -> None:
         """Should return empty list for unknown path."""
@@ -166,6 +221,18 @@ class TestHelpRegistry:
     def test_doctor_help_registered(self) -> None:
         """Should have doctor help registered."""
         assert ("doctor",) in HELP_REGISTRY
+
+    def test_tunnel_help_registered(self) -> None:
+        """Should have tunnel help registered."""
+        assert ("tunnel",) in HELP_REGISTRY
+
+    def test_tunnel_subcommands_registered(self) -> None:
+        """Should have tunnel subcommand help registered."""
+        assert ("tunnel", "status") in HELP_REGISTRY
+        assert ("tunnel", "check") in HELP_REGISTRY
+        assert ("tunnel", "start") in HELP_REGISTRY
+        assert ("tunnel", "stop") in HELP_REGISTRY
+        assert ("tunnel", "restart") in HELP_REGISTRY
 
 
 class TestHelpCLIIntegration:
@@ -252,3 +319,53 @@ class TestHelpCLIIntegration:
         )
         assert result.returncode == 0
         assert "add" in result.stdout.lower()
+
+    def test_help_tunnel_shows_tunnel_help(self) -> None:
+        """pyspotproxy help tunnel should show tunnel help."""
+        result = subprocess.run(
+            ["uv", "run", "pyspotproxy", "help", "tunnel"],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0
+        assert "tunnel" in result.stdout.lower()
+
+    def test_help_tunnel_start_shows_help(self) -> None:
+        """pyspotproxy help tunnel start should show tunnel start help."""
+        result = subprocess.run(
+            ["uv", "run", "pyspotproxy", "help", "tunnel", "start"],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0
+        assert "start" in result.stdout.lower()
+
+    def test_tunnel_minus_h_shows_help(self) -> None:
+        """pyspotproxy tunnel --help should show tunnel help."""
+        result = subprocess.run(
+            ["uv", "run", "pyspotproxy", "tunnel", "--help"],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0
+        assert "tunnel" in result.stdout.lower()
+
+    def test_tunnel_status_minus_h_shows_help(self) -> None:
+        """pyspotproxy tunnel status --help should show status help."""
+        result = subprocess.run(
+            ["uv", "run", "pyspotproxy", "tunnel", "status", "--help"],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0
+
+    def test_help_main_shows_tunnel_command(self) -> None:
+        """pyspotproxy help should list tunnel as a command."""
+        result = subprocess.run(
+            ["uv", "run", "pyspotproxy", "help"],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0
+        assert "tunnel" in result.stdout.lower()
+

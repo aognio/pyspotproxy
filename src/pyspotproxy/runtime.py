@@ -3,7 +3,9 @@
 Provides per-user runtime directories using XDG_RUNTIME_DIR with safe fallback.
 """
 
+import json
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
@@ -13,11 +15,23 @@ class RuntimePaths(NamedTuple):
     base_dir: Path
     redsocks_config: Path
     redsocks_pid: Path
+    tunnel_pid: Path
+    tunnel_meta: Path
 
 
 class RuntimeError(Exception):
     """Raised when runtime directory cannot be created or accessed."""
     pass
+
+
+class TunnelMetadata(NamedTuple):
+    """Runtime metadata for persistent tunnel."""
+    pid: int
+    target_host: str
+    target_ip: str
+    bind_host: str
+    bind_port: int
+    created_at: str
 
 
 def get_runtime_dir(env: dict[str, str] | None = None) -> Path:
@@ -148,6 +162,8 @@ def get_runtime_paths(env: dict[str, str] | None = None) -> RuntimePaths:
         base_dir=runtime_dir,
         redsocks_config=runtime_dir / "redsocks.conf",
         redsocks_pid=runtime_dir / "redsocks.pid",
+        tunnel_pid=runtime_dir / "tunnel.pid",
+        tunnel_meta=runtime_dir / "tunnel.json",
     )
 
 
@@ -175,3 +191,55 @@ def is_pyspotproxy_owned_config_path(config_path: str | None) -> bool:
         return True
 
     return False
+
+
+def save_tunnel_metadata(metadata: TunnelMetadata) -> None:
+    """Save tunnel metadata to runtime directory.
+
+    Args:
+        metadata: The tunnel metadata to save.
+    """
+    paths = get_runtime_paths()
+    with open(paths.tunnel_meta, "w") as f:
+        json.dump({
+            "pid": metadata.pid,
+            "target_host": metadata.target_host,
+            "target_ip": metadata.target_ip,
+            "bind_host": metadata.bind_host,
+            "bind_port": metadata.bind_port,
+            "created_at": metadata.created_at,
+        }, f, indent=2)
+
+
+def load_tunnel_metadata() -> TunnelMetadata | None:
+    """Load tunnel metadata from runtime directory.
+
+    Returns:
+        TunnelMetadata if exists, None otherwise.
+    """
+    paths = get_runtime_paths()
+    if not paths.tunnel_meta.exists():
+        return None
+
+    try:
+        with open(paths.tunnel_meta) as f:
+            data = json.load(f)
+        return TunnelMetadata(
+            pid=data["pid"],
+            target_host=data["target_host"],
+            target_ip=data["target_ip"],
+            bind_host=data["bind_host"],
+            bind_port=data["bind_port"],
+            created_at=data["created_at"],
+        )
+    except (json.JSONDecodeError, KeyError):
+        return None
+
+
+def clear_tunnel_metadata() -> None:
+    """Clear tunnel metadata from runtime directory."""
+    paths = get_runtime_paths()
+    try:
+        paths.tunnel_meta.unlink(missing_ok=True)
+    except OSError:
+        pass
