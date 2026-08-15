@@ -1,0 +1,177 @@
+"""Runtime path management for SpotProxy.
+
+Provides per-user runtime directories using XDG_RUNTIME_DIR with safe fallback.
+"""
+
+import os
+from pathlib import Path
+from typing import NamedTuple
+
+
+class RuntimePaths(NamedTuple):
+    """Paths for SpotProxy runtime files."""
+    base_dir: Path
+    redsocks_config: Path
+    redsocks_pid: Path
+
+
+class RuntimeError(Exception):
+    """Raised when runtime directory cannot be created or accessed."""
+    pass
+
+
+def get_runtime_dir(env: dict[str, str] | None = None) -> Path:
+    """Get the SpotProxy runtime directory.
+
+    Prefers XDG_RUNTIME_DIR if available and usable, otherwise falls back to
+    a per-user directory in /tmp.
+
+    Args:
+        env: Optional environment dict for testing. If None, uses os.environ.
+
+    Returns:
+        The Path to the SpotProxy runtime directory.
+
+    Raises:
+        RuntimeError: If the runtime directory cannot be created.
+    """
+    if env is None:
+        env = os.environ
+
+    xdg_runtime = env.get("XDG_RUNTIME_DIR", "")
+
+    if xdg_runtime and Path(xdg_runtime).is_dir():
+        runtime_base = Path(xdg_runtime)
+    else:
+        runtime_base = _get_fallback_runtime_dir(env)
+
+    runtime_dir = runtime_base / "pyspotproxy"
+
+    _ensure_runtime_dir(runtime_dir)
+
+    return runtime_dir
+
+
+def _get_fallback_runtime_dir(env: dict[str, str] | None = None) -> Path:
+    """Get the fallback runtime directory in /tmp.
+
+    Uses a per-user subdirectory to avoid collisions between users.
+
+    Args:
+        env: Optional environment dict for testing.
+
+    Returns:
+        The fallback base runtime directory path.
+    """
+    if env is None:
+        env = os.environ
+
+    uid = os.getuid()
+    return Path(f"/tmp/pyspotproxy-{uid}")
+
+
+def _ensure_runtime_dir(path: Path) -> None:
+    """Ensure the runtime directory exists with appropriate permissions.
+
+    Args:
+        path: The directory path to create.
+
+    Raises:
+        RuntimeError: If the directory cannot be created or has wrong ownership.
+    """
+    if path.exists():
+        if not path.is_dir():
+            raise RuntimeError(
+                f"Runtime path exists but is not a directory: {path}"
+            )
+
+        if not _is_safe_runtime_dir(path):
+            raise RuntimeError(
+                f"Runtime directory has incorrect ownership: {path}"
+            )
+        return
+
+    try:
+        path.mkdir(mode=0o700, parents=True)
+    except PermissionError as e:
+        raise RuntimeError(
+            f"Cannot create runtime directory: {path}\n"
+            f"  Error: {e}"
+        ) from e
+    except OSError as e:
+        raise RuntimeError(
+            f"Cannot create runtime directory: {path}\n"
+            f"  Error: {e}"
+        ) from e
+
+
+def _is_safe_runtime_dir(path: Path) -> bool:
+    """Check if a runtime directory has correct ownership.
+
+    The directory must be owned by the current user and not be world-writable
+    or group-writable.
+
+    Args:
+        path: The directory to check.
+
+    Returns:
+        True if the directory is safe, False otherwise.
+    """
+    try:
+        stat = path.stat()
+        uid = os.getuid()
+
+        if stat.st_uid != uid:
+            return False
+
+        mode = stat.st_mode
+        if mode & 0o077:
+            return False
+
+        return True
+    except OSError:
+        return False
+
+
+def get_runtime_paths(env: dict[str, str] | None = None) -> RuntimePaths:
+    """Get all SpotProxy runtime paths.
+
+    Args:
+        env: Optional environment dict for testing.
+
+    Returns:
+        RuntimePaths with all relevant runtime file paths.
+    """
+    runtime_dir = get_runtime_dir(env)
+
+    return RuntimePaths(
+        base_dir=runtime_dir,
+        redsocks_config=runtime_dir / "redsocks.conf",
+        redsocks_pid=runtime_dir / "redsocks.pid",
+    )
+
+
+def is_pyspotproxy_owned_config_path(config_path: str | None) -> bool:
+    """Check if a config path is owned by pyspotproxy.
+
+    This checks for both the XDG runtime path and any other pyspotproxy-owned
+    runtime locations.
+
+    Args:
+        config_path: The config path to check.
+
+    Returns:
+        True if the path is owned by pyspotproxy.
+    """
+    if config_path is None:
+        return False
+
+    runtime_dir = get_runtime_dir()
+
+    if config_path.startswith(str(runtime_dir)):
+        return True
+
+    if "/run/pyspotproxy" in config_path:
+        return True
+
+    return False

@@ -17,3 +17,33 @@ username = "gnrfan"
 private_key = "~/.ssh/id_rsa_proxy_client"
 public_key = "~/.ssh/id_rsa_proxy_client.pub"
 port = 22
+ready_timeout = 60
+retry_interval = 2
+
+[monitoring]
+interval = 10
+
+[tunnel]
+bind_host = "127.0.0.1"
+bind_port = 1080
+connect_timeout = 10
+server_alive_interval = 10
+server_alive_count_max = 3
+
+[proxy]
+check_url = "https://ifconfig.me/ip"
+check_timeout = 10
+
+[cli]
+style = "unicode"
+monochrome = false
+animations = true
+
+[routing]
+enabled = false
+users = ["gnrfan"]
+ports = [80, 443]
+
+[routing.redsocks]
+bind_host = "127.0.0.1"
+bind_port = 12345

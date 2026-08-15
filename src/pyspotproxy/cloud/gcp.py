@@ -1,6 +1,6 @@
 from google.api_core.exceptions import NotFound
 from google.cloud import compute_v1
-from spotproxy.config import GCPConfig
+from ..config import GCPConfig
 from .models import Instance, HealthStatus
 
 

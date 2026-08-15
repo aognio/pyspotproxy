@@ -1,0 +1,820 @@
+import argparse
+import sys
+
+from .cli import CLIConsole
+from .cli.parser import _preparse_presentation_args, SpotProxyArgumentParser
+from .cloud.gcp import GCPCompute
+from .config import Config
+from .config_editor import ConfigEditor
+from .doctor import (
+    CheckContext,
+    Doctor,
+    DoctorCheckStatus,
+    DoctorReport,
+)
+from .monitoring import SpotProxyMonitor
+from .proxy import ProxyChecker
+from .routing import NftablesRouter, RedsocksManager, RoutingStatus, UserStatus
+from .ssh import SSHProvisioner
+from .tunnel import SSHTunnel, TunnelError
+
+
+def provision(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
+    name = config.cloud.gcp.instance.name
+
+    instance = compute.get_instance(name)
+
+    if not instance:
+        public_key = config.ssh.public_key.read_text().strip()
+        with console.status(f"Creating Spot VM '{name}'..."):
+            instance = compute.create_instance(
+                ssh_username=config.ssh.username,
+                ssh_public_key=public_key,
+            )
+
+    health = compute.health(instance)
+
+    if not health.public_ip:
+        console.error(f"VM '{name}' has no public IP")
+        sys.exit(1)
+
+    console.success("Spot VM created")
+
+    with console.status("Waiting for SSH..."):
+        ssh_provisioner = SSHProvisioner(config.ssh)
+        ssh_provisioner.wait_until_ready(health.public_ip)
+    console.success("SSH ready")
+
+    with console.status("Provisioning remote server..."):
+        ssh_provisioner.provision(health.public_ip)
+    console.success("SpotProxy server ready")
+
+    console.print()
+    console.kv("Public IP", health.public_ip)
+
+
+def status(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
+    name = config.cloud.gcp.instance.name
+    health = compute.health_by_instance_name(name)
+
+    if health.exists:
+        sym = console._symbols["running"]
+        console.print(f"{sym} {name}")
+        console.kv("Status", "RUNNING" if health.running else "STOPPED")
+        if health.public_ip:
+            console.kv("Public IP", health.public_ip)
+    else:
+        sym = console._symbols["inactive"]
+        console.print(f"{sym} {name}")
+        console.print(f"  [secondary]Instance does not exist[/secondary]")
+
+
+def monitor(
+    compute: GCPCompute,
+    config: Config,
+    console: CLIConsole,
+) -> None:
+    from datetime import datetime
+
+    name = config.cloud.gcp.instance.name
+
+    console.info("Press Ctrl+C to stop monitoring")
+
+    prev_health = None
+    try:
+        while True:
+            health = compute.health_by_instance_name(name)
+            timestamp = datetime.now().strftime("%H:%M:%S")
+
+            if health.exists and health.running:
+                status_text = "RUNNING"
+                sym = console._symbols["running"]
+                ip = health.public_ip or "N/A"
+                console.status_line(
+                    f"{timestamp}  {sym} {status_text:8} {ip}"
+                )
+            elif health.exists:
+                status_text = "STOPPED"
+                sym = console._symbols["inactive"]
+                console.status_line(
+                    f"{timestamp}  {sym} {status_text:8}"
+                )
+            else:
+                sym = console._symbols["warning"]
+                console.status_line(
+                    f"{timestamp}  {sym} MISSING"
+                )
+
+            prev_health = health
+            import time
+            time.sleep(config.monitoring.interval)
+
+    except KeyboardInterrupt:
+        console.print()
+        console.success("Monitoring stopped")
+
+
+def destroy(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
+    name = config.cloud.gcp.instance.name
+
+    with console.status(f"Deleting '{name}'..."):
+        if compute.delete_instance_by_name(name):
+            console.success("Deleted")
+        else:
+            console.warning(f"Instance '{name}' does not exist")
+
+
+def proxy_check(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
+    name = config.cloud.gcp.instance.name
+
+    instance = compute.get_instance(name)
+    if not instance:
+        console.warning(f"VM '{name}' does not exist. Run 'provision' first.")
+        sys.exit(1)
+
+    health = compute.health(instance)
+    if not health.running:
+        console.warning(f"VM '{name}' is not running.")
+        sys.exit(1)
+
+    if not health.public_ip:
+        console.warning(f"VM '{name}' has no public IP.")
+        sys.exit(1)
+
+    console.kv("Spot VM", health.public_ip)
+
+    ssh_provisioner = SSHProvisioner(config.ssh)
+    if not ssh_provisioner.test(health.public_ip).reachable:
+        console.error("SSH is not reachable")
+        sys.exit(1)
+
+    tunnel = SSHTunnel(config.ssh, config.tunnel)
+    bind_addr = f"{config.tunnel.bind_host}:{config.tunnel.bind_port}"
+
+    try:
+        with console.status(f"Starting SOCKS tunnel on {bind_addr}..."):
+            with tunnel.connected(health.public_ip):
+                pass
+
+        console.success("Tunnel ready")
+        console.print()
+
+        with console.status("Checking HTTPS proxy..."):
+            checker = ProxyChecker(config.proxy, config.tunnel)
+            status = checker.check(health.public_ip)
+
+        if status.reachable and status.expected_ip == status.observed_ip:
+            console.success("Proxy check passed")
+            console.print()
+            console.kv("Expected IP", status.expected_ip or "N/A")
+            console.kv("Observed IP", status.observed_ip or "N/A")
+        else:
+            console.error("Proxy check failed")
+            console.print()
+            console.kv("Expected IP", status.expected_ip or "N/A")
+            console.kv("Observed IP", status.observed_ip or "N/A")
+            sys.exit(1)
+
+    except TunnelError as e:
+        console.error(f"Tunnel error: {e}")
+        sys.exit(1)
+
+
+def _get_routing_status(
+    config: Config,
+    config_editor: ConfigEditor,
+    console: CLIConsole,
+) -> RoutingStatus:
+    """Get current routing status by querying runtime state."""
+    router = NftablesRouter()
+    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
+
+    active = router.is_active()
+    runtime_users = router.get_runtime_users()
+    config_users = list(config.routing.users)
+    config_uids = []
+
+    for username in config_users:
+        try:
+            uid = router._get_uid(username)
+            config_uids.append(uid)
+        except ValueError:
+            pass
+
+    users = []
+    for username, uid in runtime_users:
+        persistent = username in config_users
+        users.append(UserStatus(
+            username=username,
+            uid=uid,
+            persistent=persistent,
+        ))
+
+    socks_ready = redsocks.is_listening()
+    redsocks_listening = socks_ready
+
+    return RoutingStatus(
+        active=active,
+        users=tuple(users),
+        ports=config.routing.ports,
+        redsocks_listening=redsocks_listening,
+        socks_ready=socks_ready,
+    )
+
+
+def route_show(
+    config: Config,
+    config_editor: ConfigEditor,
+    console: CLIConsole,
+) -> None:
+    """Show routing status."""
+    status = _get_routing_status(config, config_editor, console)
+
+    if status.active:
+        sym = console._symbols["running"]
+        console.print(f"{sym} SpotProxy routing active")
+    else:
+        sym = console._symbols["inactive"]
+        console.print(f"{sym} SpotProxy routing inactive")
+
+    console.print()
+
+    if status.users:
+        for user in status.users:
+            persistent_mark = "persistent" if user.persistent else "ephemeral"
+            sym = console._symbols["running"] if user.persistent else console._symbols["operation"]
+            console.print(
+                f"  {sym} {user.username:12} UID {user.uid:5}  {persistent_mark}"
+            )
+    else:
+        console.print("  [secondary]No users currently routed[/secondary]")
+
+    console.print()
+
+    ports_str = ", ".join(str(p) for p in status.ports)
+    console.kv("TCP ports", ports_str)
+    redsocks_addr = f"{config.routing.redsocks.bind_host}:{config.routing.redsocks.bind_port}"
+    console.kv("Redsocks", redsocks_addr)
+    socks_addr = f"{config.tunnel.bind_host}:{config.tunnel.bind_port}"
+    console.kv("SOCKS", socks_addr)
+
+
+def route_enable(
+    config: Config,
+    config_editor: ConfigEditor,
+    console: CLIConsole,
+) -> None:
+    """Enable routing for configured users."""
+    from .routing import NftablesError, RedsocksError, SubprocessTimeout
+
+    router = NftablesRouter()
+    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
+
+    console.info("Validating configuration...")
+
+    uids = []
+    for username in config.routing.users:
+        try:
+            uid = router._get_uid(username)
+            uids.append(uid)
+            console.detail(f"  {username} -> UID {uid}")
+        except ValueError as e:
+            console.error(str(e))
+            sys.exit(1)
+
+    console.info("Checking SOCKS endpoint...")
+    if not redsocks.is_listening():
+        bind_addr = f"{config.tunnel.bind_host}:{config.tunnel.bind_port}"
+        console.error(f"SOCKS not listening on {bind_addr}")
+        console.error("Start SOCKS tunnel first with: pyspotproxy proxy-check")
+        sys.exit(1)
+
+    redsocks_started = False
+    console.info("Starting redsocks...")
+    try:
+        redsocks.start()
+        redsocks_started = True
+    except RedsocksError as e:
+        console.error("Could not start redsocks")
+        for line in str(e).split("\n"):
+            console.print(f"  {line}")
+        sys.exit(1)
+
+    if not redsocks.is_listening():
+        console.error("Redsocks failed to start")
+        sys.exit(1)
+    console.success("Redsocks listening")
+
+    console.info("Configuring nftables...")
+    try:
+        router.enable(uids, list(config.routing.ports), config.routing.redsocks.bind_port)
+    except SubprocessTimeout as e:
+        console.error("Failed to configure nftables")
+        console.error(str(e))
+        if redsocks_started:
+            console.info("Cleaning up redsocks...")
+            redsocks.stop()
+        sys.exit(1)
+    except NftablesError as e:
+        console.error("Failed to configure nftables")
+        for line in str(e).split("\n"):
+            console.print(f"  {line}")
+        if redsocks_started:
+            console.info("Cleaning up redsocks...")
+            redsocks.stop()
+        sys.exit(1)
+
+    console.success("Routing enabled")
+    console.print()
+    route_show(config, config_editor, console)
+
+
+def route_disable(
+    config: Config,
+    config_editor: ConfigEditor,
+    console: CLIConsole,
+) -> None:
+    """Disable routing."""
+    router = NftablesRouter()
+    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
+
+    console.info("Removing nftables rules...")
+    router.disable()
+    console.success("nftables rules removed")
+
+    console.info("Stopping redsocks...")
+    redsocks.stop()
+    console.success("Redsocks stopped")
+
+    console.success("Routing disabled")
+
+
+def route_add(
+    usernames: list[str],
+    ephemeral: bool,
+    config: Config,
+    config_editor: ConfigEditor,
+    console: CLIConsole,
+) -> None:
+    """Add users to routing.
+    
+    Persistent mode: Add to config always, add to nftables only if active.
+    Ephemeral mode: Add to nftables only (fail if not active), never persist.
+    """
+    from .routing import NftablesError, SubprocessTimeout
+
+    router = NftablesRouter()
+    routing_active = router.is_active()
+
+    console.info("Validating users...")
+    for username in usernames:
+        try:
+            uid = router._get_uid(username)
+            console.detail(f"  {username} -> UID {uid}")
+        except ValueError as e:
+            console.error(str(e))
+            sys.exit(1)
+
+    if not ephemeral:
+        console.info("Updating persistent configuration...")
+        for username in usernames:
+            if config_editor.add_routing_user(username):
+                console.success(f"Added {username} to config")
+            else:
+                console.detail(f"  {username} already in config")
+
+    if routing_active:
+        console.info("Adding to runtime routing...")
+        for username in usernames:
+            try:
+                uid = router.add_user(username, ephemeral=ephemeral)
+                console.success(f"Added {username} (UID {uid})")
+            except SubprocessTimeout as e:
+                console.error(str(e))
+                sys.exit(1)
+            except NftablesError as e:
+                console.error(str(e))
+                sys.exit(1)
+    elif ephemeral:
+        console.error("Routing is not active")
+        console.error("Ephemeral users require an active routing session. Run: pyspotproxy route enable")
+        sys.exit(1)
+
+    console.print()
+    route_show(config, config_editor, console)
+
+
+def route_remove(
+    usernames: list[str],
+    ephemeral: bool,
+    config: Config,
+    config_editor: ConfigEditor,
+    console: CLIConsole,
+) -> None:
+    """Remove users from routing."""
+    router = NftablesRouter()
+
+    console.info("Removing from runtime routing...")
+    for username in usernames:
+        try:
+            uid = router.remove_user(username)
+            console.success(f"Removed {username} (UID {uid})")
+        except ValueError as e:
+            console.error(str(e))
+            sys.exit(1)
+
+    if not ephemeral:
+        console.info("Updating persistent configuration...")
+        for username in usernames:
+            if config_editor.remove_routing_user(username):
+                console.success(f"Removed {username} from config")
+            else:
+                console.detail(f"  {username} not in config")
+
+    console.print()
+    route_show(config, config_editor, console)
+
+
+def _create_doctor_context(config: Config) -> CheckContext:
+    """Create the doctor check context from config."""
+    return CheckContext(
+        ssh_private_key=config.ssh.private_key,
+        ssh_public_key=config.ssh.public_key,
+        tunnel_bind_host=config.tunnel.bind_host,
+        tunnel_bind_port=config.tunnel.bind_port,
+        redsocks_bind_host=config.routing.redsocks.bind_host,
+        redsocks_bind_port=config.routing.redsocks.bind_port,
+        routing_users=config.routing.users,
+        routing_ports=config.routing.ports,
+        redsocks_config_path="/run/pyspotproxy/redsocks.conf",
+    )
+
+
+def _render_report(report: DoctorReport, console: CLIConsole) -> None:
+    """Render a doctor report using the CLI console."""
+    categories: dict[str, list[tuple[str, str, DoctorCheckStatus, tuple[str, ...]]]] = {}
+
+    for check in report.checks:
+        if check.category not in categories:
+            categories[check.category] = []
+        categories[check.category].append((check.name, check.message, check.status, check.details))
+
+    for category, checks in categories.items():
+        console.print()
+        console.print(f"[bold]{category}[/bold]")
+        for name, message, status, details in checks:
+            if status == DoctorCheckStatus.OK:
+                sym = console._symbols["success"]
+                console.print(f"  {sym} {name}   {message}")
+            elif status == DoctorCheckStatus.WARNING:
+                sym = console._symbols["warning"]
+                console.print(f"  {sym} {name}   {message}")
+            else:
+                sym = console._symbols["failure"]
+                console.print(f"  {sym} {name}   {message}")
+            if details:
+                for detail in details:
+                    console.print(f"    {detail}")
+
+
+def doctor_diagnose(config: Config, console: CLIConsole) -> None:
+    """Run doctor diagnostics."""
+    ctx = _create_doctor_context(config)
+    doctor = Doctor(ctx)
+
+    with console.status("Diagnosing..."):
+        report = doctor.diagnose()
+
+    console.print()
+    console.print(f"[bold]pyspotproxy doctor[/bold]")
+    _render_report(report, console)
+
+    console.print()
+    console.print(f"[bold]Result[/bold]")
+    if report.healthy:
+        console.success("All checks passed")
+    else:
+        error_count = len(report.errors)
+        warning_count = len(report.warnings)
+        if error_count > 0:
+            console.error(f"{error_count} problem(s) found")
+        if warning_count > 0:
+            console.warning(f"{warning_count} warning(s)")
+        console.print()
+        if report.fixable_issues:
+            console.print("[secondary]Run: pyspotproxy doctor fix[/secondary]")
+
+
+def doctor_fix(config: Config, console: CLIConsole) -> None:
+    """Run doctor diagnostics and fix any fixable issues."""
+    ctx = _create_doctor_context(config)
+    doctor = Doctor(ctx)
+
+    console.print()
+    console.operation("Diagnosing...")
+    report = doctor.diagnose()
+
+    fixable_errors = report.fixable_issues
+    fixable_warnings = report.fixable_warnings
+    manual_issues = report.manual_issues
+
+    has_fixable = fixable_errors or fixable_warnings or doctor._has_system_redsocks_conflict()
+
+    if report.healthy and not has_fixable:
+        console.success("No repairs needed")
+        return
+
+    if not has_fixable:
+        console.print()
+        console.print(f"[bold]pyspotproxy doctor[/bold]")
+        _render_report(report, console)
+        console.print()
+        console.error("No automatic repairs available")
+        console.print()
+        console.print("[secondary]Issues requiring manual intervention:[/secondary]")
+        for check in manual_issues:
+            console.print(f"  - {check.name}: {check.message}")
+        sys.exit(1)
+
+    missing = doctor.get_missing_packages()
+    if missing:
+        console.print()
+        console.operation("Installing packages...")
+        for pkg in missing:
+            console.detail(f"  {pkg}")
+
+        final_report, install_result, service_actions = doctor.fix()
+
+        if install_result and install_result.success:
+            console.print()
+            console.success("Packages installed successfully")
+        elif install_result:
+            console.print()
+            console.error("Package installation failed")
+            console.print()
+            console.print(f"[secondary]stdout:[/secondary] {install_result.stdout[:200]}")
+            console.print(f"[secondary]stderr:[/secondary] {install_result.stderr[:200]}")
+            sys.exit(1)
+    else:
+        if doctor._has_system_redsocks_conflict():
+            console.print()
+            console.operation("Disabling system redsocks service...")
+            final_report, _, service_actions = doctor.fix()
+            for action in service_actions:
+                console.success(action)
+        else:
+            final_report, _, service_actions = doctor.fix()
+
+    console.print()
+    console.operation("Verifying...")
+    console.print()
+    console.print(f"[bold]pyspotproxy doctor[/bold]")
+    _render_report(final_report, console)
+
+    console.print()
+    if final_report.healthy:
+        console.success("SpotProxy prerequisites are healthy")
+    else:
+        console.warning("Some issues remain")
+        for check in final_report.manual_issues:
+            console.print(f"  - {check.name}: {check.message}")
+        sys.exit(1)
+
+
+def parse_args() -> argparse.Namespace:
+    style, monochrome = _preparse_presentation_args()
+
+    parser = SpotProxyArgumentParser(
+        style=style,
+        monochrome=monochrome,
+        description="SpotProxy development tools",
+    )
+
+    parser.add_argument(
+        "--config",
+        default="config.toml",
+        help="Configuration file (default: config.toml)",
+    )
+
+    parser.add_argument(
+        "--cli-style",
+        choices=["unicode", "ascii"],
+        default=None,
+        help="Output style (default: unicode)",
+    )
+
+    parser.add_argument(
+        "--monochrome",
+        action="store_true",
+        help="Disable colors",
+    )
+
+    subparsers = parser.add_subparsers(
+        dest="command",
+        required=False,
+    )
+
+    subparsers.add_parser(
+        "provision",
+        help="Provision the configured Spot VM",
+    )
+
+    subparsers.add_parser(
+        "status",
+        help="Show the Spot VM status",
+    )
+
+    subparsers.add_parser(
+        "monitor",
+        help="Continuously monitor the Spot VM",
+    )
+
+    subparsers.add_parser(
+        "destroy",
+        help="Destroy the Spot VM",
+    )
+
+    subparsers.add_parser(
+        "proxy-check",
+        help="Check proxy connectivity through the Spot VM",
+    )
+
+    route_parser = subparsers.add_parser(
+        "route",
+        help="Manage transparent routing (show status)",
+    )
+
+    route_subparsers = route_parser.add_subparsers(
+        dest="route_command",
+        required=False,
+    )
+
+    route_subparsers.add_parser(
+        "enable",
+        help="Enable routing for configured users",
+    )
+
+    route_subparsers.add_parser(
+        "disable",
+        help="Disable routing",
+    )
+
+    route_add_parser = route_subparsers.add_parser(
+        "add",
+        help="Add users to routing",
+    )
+    route_add_parser.add_argument(
+        "users",
+        nargs="+",
+        help="Username(s) to add",
+    )
+    route_add_parser.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Do not persist to config",
+    )
+
+    route_remove_parser = route_subparsers.add_parser(
+        "remove",
+        help="Remove users from routing",
+    )
+    route_remove_parser.add_argument(
+        "users",
+        nargs="+",
+        help="Username(s) to remove",
+    )
+    route_remove_parser.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Do not modify config",
+    )
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Diagnose and repair SpotProxy prerequisites",
+    )
+    doctor_subparsers = doctor_parser.add_subparsers(
+        dest="doctor_command",
+        required=False,
+    )
+    doctor_subparsers.add_parser(
+        "diagnose",
+        help="Run diagnostics (read-only)",
+    )
+    doctor_subparsers.add_parser(
+        "fix",
+        help="Repair fixable issues",
+    )
+
+    return parser.parse_args()
+
+
+def main() -> None:
+    from . import __version__
+    from .cli.parser import _preparse_presentation_args, print_version
+
+    if "--version" in sys.argv:
+        print_version(__version__)
+        sys.exit(0)
+
+    args = parse_args()
+
+    if args.command is None:
+        from .cli.parser import _preparse_presentation_args
+        style, monochrome = _preparse_presentation_args()
+        console = CLIConsole(style=style, monochrome=monochrome, animations=False)
+        console.print()
+        console.print(f"[bold]pyspotproxy[/bold]")
+        console.print()
+        console.print("  Disposable cloud proxy orchestration")
+        console.print()
+        console.print("[secondary]Usage[/secondary]")
+        console.print("  pyspotproxy \\[options] COMMAND")
+        console.print()
+        console.print("[secondary]Commands[/secondary]")
+        console.print(f"  {'provision':<14}[secondary]Create and configure the Spot VM[/secondary]")
+        console.print(f"  {'status':<14}[secondary]Show current SpotProxy status[/secondary]")
+        console.print(f"  {'monitor':<14}[secondary]Continuously monitor the Spot VM[/secondary]")
+        console.print(f"  {'proxy-check':<14}[secondary]Verify traffic through the SOCKS proxy[/secondary]")
+        console.print(f"  {'route':<14}[secondary]Manage transparent routing[/secondary]")
+        console.print(f"  {'doctor':<14}[secondary]Diagnose and repair prerequisites[/secondary]")
+        console.print(f"  {'destroy':<14}[secondary]Destroy the Spot VM[/secondary]")
+        console.print()
+        console.print("[secondary]Options[/secondary]")
+        console.print(f"  {'--config PATH':<22}[secondary]Configuration file[/secondary]")
+        console.print(f"  {'--cli-style':<22}[secondary]Terminal symbol style[/secondary]")
+        console.print(f"  {'--monochrome':<22}[secondary]Disable colors[/secondary]")
+        console.print(f"  {'--version':<22}[secondary]Show version[/secondary]")
+        console.print(f"  {'-h, --help':<22}[secondary]Show help[/secondary]")
+        console.print()
+        sys.exit(0)
+
+    config = Config.from_file(args.config)
+
+    cli_style = args.cli_style or config.cli.style
+    monochrome = args.monochrome or config.cli.monochrome
+    animations = config.cli.animations
+
+    console = CLIConsole(
+        style=cli_style,
+        monochrome=monochrome,
+        animations=animations,
+    )
+
+    compute = GCPCompute(config.cloud.gcp)
+    config_editor = ConfigEditor(args.config)
+
+    match args.command:
+        case "provision":
+            provision(compute, config, console)
+
+        case "status":
+            status(compute, config, console)
+
+        case "monitor":
+            monitor(compute, config, console)
+
+        case "destroy":
+            destroy(compute, config, console)
+
+        case "proxy-check":
+            proxy_check(compute, config, console)
+
+        case "route":
+            if args.route_command is None:
+                route_show(config, config_editor, console)
+            else:
+                match args.route_command:
+                    case "enable":
+                        route_enable(config, config_editor, console)
+
+                    case "disable":
+                        route_disable(config, config_editor, console)
+
+                    case "add":
+                        route_add(
+                            args.users,
+                            args.ephemeral,
+                            config,
+                            config_editor,
+                            console,
+                        )
+
+                    case "remove":
+                        route_remove(
+                            args.users,
+                            args.ephemeral,
+                            config,
+                            config_editor,
+                            console,
+                        )
+
+        case "doctor":
+            if args.doctor_command is None or args.doctor_command == "diagnose":
+                doctor_diagnose(config, console)
+            elif args.doctor_command == "fix":
+                doctor_fix(config, console)
+
+
+if __name__ == "__main__":
+    main()

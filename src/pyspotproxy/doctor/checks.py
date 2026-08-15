@@ -1,0 +1,714 @@
+"""Diagnostic checks for the doctor module."""
+
+import os
+import platform
+import socket
+import stat
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import pwd
+
+from .listener import (
+    ListenerInspector,
+    RedsocksDiagnoser,
+    SOCKSTunnelDiagnoser,
+    SudoPrivilegeEscalator,
+)
+from .models import (
+    DoctorCheck,
+    DoctorCheckStatus,
+    ListenerDiagnosis,
+    ListenerKind,
+    RedsocksDiagnosis,
+    RedsocksState,
+)
+
+
+@dataclass(frozen=True)
+class CheckContext:
+    """Context passed to all checks - contains configuration and dependencies."""
+    ssh_private_key: Path
+    ssh_public_key: Path
+    tunnel_bind_host: str
+    tunnel_bind_port: int
+    redsocks_bind_host: str
+    redsocks_bind_port: int
+    routing_users: tuple[str, ...]
+    routing_ports: tuple[int, ...]
+    redsocks_config_path: str = "/run/pyspotproxy/redsocks.conf"
+
+
+class Check:
+    """Base class for diagnostic checks."""
+
+    def __init__(self, name: str, category: str) -> None:
+        self.name = name
+        self.category = category
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        """Run the check. Must be implemented by subclasses."""
+        raise NotImplementedError
+
+
+class OperatingSystemCheck(Check):
+    """Check that the system is Linux."""
+
+    def __init__(self) -> None:
+        super().__init__("Operating system", "System")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        system = platform.system()
+        if system == "Linux":
+            distro = self._get_distro()
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.OK,
+                message=f"Linux ({distro})",
+                fixable=False,
+            )
+        elif system == "Darwin":
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message="macOS detected. SpotProxy routing requires Linux.",
+                fixable=False,
+            )
+        else:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"Unsupported OS: {system}",
+                fixable=False,
+            )
+
+    def _get_distro(self) -> str:
+        """Get the distribution name."""
+        try:
+            if os.path.exists("/etc/os-release"):
+                with open("/etc/os-release") as f:
+                    for line in f:
+                        if line.startswith("PRETTY_NAME="):
+                            return line.split("=", 1)[1].strip().strip('"')
+        except Exception:
+            pass
+        return platform.release()
+
+
+class ExecutableCheck(Check):
+    """Check for required executables."""
+
+    def __init__(self, name: str, executable: str, category: str = "System") -> None:
+        super().__init__(name, category)
+        self.executable = executable
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        import shutil
+        path = shutil.which(self.executable)
+        if path:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.OK,
+                message=f"{path}",
+                fixable=False,
+            )
+        else:
+            fixable = self.executable in ("redsocks", "nft", "ssh")
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message="not installed",
+                fixable=fixable,
+            )
+
+
+class NftablesVersionCheck(Check):
+    """Check nftables version and functionality."""
+
+    def __init__(self) -> None:
+        super().__init__("nftables functional", "System")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        try:
+            result = subprocess.run(
+                ["nft", "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                version = result.stdout.strip()
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.OK,
+                    message=version,
+                    fixable=False,
+                )
+            else:
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.ERROR,
+                    message="nft command failed",
+                    fixable=False,
+                )
+        except FileNotFoundError:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message="nft not installed",
+                fixable=True,
+            )
+        except subprocess.TimeoutExpired:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.WARNING,
+                message="nft version check timed out",
+                fixable=False,
+            )
+        except Exception as e:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"nft check failed: {e}",
+                fixable=False,
+            )
+
+
+class RedsocksCheck(Check):
+    """Check redsocks executable."""
+
+    def __init__(self) -> None:
+        super().__init__("redsocks", "System")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        import shutil
+        path = shutil.which("redsocks")
+        if not path:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message="Package/executable is not installed.",
+                fixable=True,
+            )
+
+        version_msg = path
+        try:
+            result = subprocess.run(
+                ["redsocks", "-h"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if result.returncode == 0:
+                first_line = result.stdout.split("\n")[0] if result.stdout else ""
+                if first_line:
+                    version_msg = f"{path} - {first_line}"
+        except Exception:
+            pass
+
+        return DoctorCheck(
+            name=self.name,
+            category=self.category,
+            status=DoctorCheckStatus.OK,
+            message=version_msg,
+            fixable=False,
+        )
+
+
+class SudoCheck(Check):
+    """Check that sudo is available."""
+
+    def __init__(self) -> None:
+        super().__init__("sudo", "System")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        import shutil
+        path = shutil.which("sudo")
+        if path:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.OK,
+                message=path,
+                fixable=False,
+            )
+        else:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message="sudo is not installed",
+                fixable=False,
+            )
+
+
+class SSHPrivateKeyCheck(Check):
+    """Check SSH private key."""
+
+    def __init__(self) -> None:
+        super().__init__("Private key", "SSH")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        path = ctx.ssh_private_key
+        path_str = str(path)
+
+        if not path.exists():
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"{path_str} does not exist",
+                fixable=False,
+            )
+
+        if not path.is_file():
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"{path_str} is not a regular file",
+                fixable=False,
+            )
+
+        if not os.access(path, os.R_OK):
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"{path_str} is not readable",
+                fixable=False,
+            )
+
+        mode = path.stat().st_mode
+        perm_bits = stat.S_IMODE(mode)
+        unsafe_bits = stat.S_IWGRP | stat.S_IWOTH
+        if perm_bits & unsafe_bits:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.WARNING,
+                message=f"{path_str} has unsafe permissions (run: chmod 600 {path_str})",
+                fixable=True,
+            )
+
+        return DoctorCheck(
+            name=self.name,
+            category=self.category,
+            status=DoctorCheckStatus.OK,
+            message=path_str,
+            fixable=False,
+        )
+
+
+class SSHPublicKeyCheck(Check):
+    """Check SSH public key."""
+
+    def __init__(self) -> None:
+        super().__init__("Public key", "SSH")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        path = ctx.ssh_public_key
+        path_str = str(path)
+
+        if not path.exists():
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"{path_str} does not exist",
+                fixable=False,
+            )
+
+        if not path.is_file():
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"{path_str} is not a regular file",
+                fixable=False,
+            )
+
+        if not os.access(path, os.R_OK):
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"{path_str} is not readable",
+                fixable=False,
+            )
+
+        return DoctorCheck(
+            name=self.name,
+            category=self.category,
+            status=DoctorCheckStatus.OK,
+            message=path_str,
+            fixable=False,
+        )
+
+
+class RoutingUserCheck(Check):
+    """Check that a configured routing user exists locally."""
+
+    def __init__(self, username: str) -> None:
+        super().__init__(username, "Routing")
+        self.username = username
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        try:
+            pwd_entry = pwd.getpwnam(self.username)
+            return DoctorCheck(
+                name=self.username,
+                category=self.category,
+                status=DoctorCheckStatus.OK,
+                message=f"UID {pwd_entry.pw_uid}",
+                fixable=False,
+            )
+        except KeyError:
+            return DoctorCheck(
+                name=self.username,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message="local user does not exist",
+                fixable=False,
+            )
+
+
+class SOCKSPortCheck(Check):
+    """Check if the SOCKS tunnel port is available and classify the owner."""
+
+    def __init__(self) -> None:
+        super().__init__("SOCKS", "Routing")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        privileger = SudoPrivilegeEscalator()
+        diagnoser = SOCKSTunnelDiagnoser(
+            bind_host=ctx.tunnel_bind_host,
+            bind_port=ctx.tunnel_bind_port,
+            privileger=privileger,
+        )
+
+        diagnosis = diagnoser.diagnose()
+        return self._make_check(ctx, diagnosis)
+
+    def _make_check(self, ctx: CheckContext, diagnosis: ListenerDiagnosis) -> DoctorCheck:
+        """Convert diagnosis result to DoctorCheck."""
+        details: list[str] = []
+        addr = f"{ctx.tunnel_bind_host}:{ctx.tunnel_bind_port}"
+
+        match diagnosis.kind:
+            case ListenerKind.FREE:
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.OK,
+                    message=f"{addr} available",
+                    fixable=False,
+                )
+
+            case ListenerKind.SSH_SOCKS_TUNNEL:
+                listener = diagnosis.listener
+                if listener:
+                    details.append(f"PID        {listener.pid or 'N/A'}")
+                    details.append(f"User       {listener.username or 'N/A'}")
+                    if listener.executable:
+                        details.append(f"Binary     {listener.executable}")
+                    if listener.command:
+                        cmd_short = " ".join(listener.command[:6])
+                        if len(cmd_short) > 60:
+                            cmd_short = cmd_short[:60] + "..."
+                        details.append(f"Command    {cmd_short}")
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.OK,
+                    message=f"{addr} OpenSSH dynamic tunnel",
+                    fixable=False,
+                    details=tuple(details),
+                )
+
+            case ListenerKind.OTHER_PROCESS:
+                listener = diagnosis.listener
+                if listener:
+                    details.append(f"PID        {listener.pid or 'N/A'}")
+                    details.append(f"Process    {listener.process_name or 'N/A'}")
+                    details.append(f"User       {listener.username or 'N/A'}")
+                    if listener.executable:
+                        details.append(f"Binary     {listener.executable}")
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.ERROR,
+                    message=f"{addr} occupied by unexpected process",
+                    fixable=False,
+                    details=tuple(details),
+                )
+
+            case ListenerKind.UNIDENTIFIED:
+                if diagnosis.permission_limited:
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.WARNING,
+                        message=f"{addr} occupied (owner hidden without elevated privileges)",
+                        fixable=False,
+                    )
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.ERROR,
+                    message=f"{addr} occupied by unknown process",
+                    fixable=False,
+                )
+
+
+class RedsocksPortCheck(Check):
+    """Check if the redsocks port is available and classify the owner."""
+
+    def __init__(self) -> None:
+        super().__init__("Redsocks", "Routing")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        privileger = SudoPrivilegeEscalator()
+        diagnoser = RedsocksDiagnoser(
+            bind_host=ctx.redsocks_bind_host,
+            bind_port=ctx.redsocks_bind_port,
+            pyspotproxy_config_path=ctx.redsocks_config_path,
+            privileger=privileger,
+        )
+
+        diagnosis = diagnoser.diagnose()
+        full_diagnosis = diagnoser.diagnose_full()
+        return self._make_check(ctx, diagnosis, full_diagnosis)
+
+    def _make_check(
+        self,
+        ctx: CheckContext,
+        diagnosis: RedsocksDiagnosis,
+        full_diagnosis: ListenerDiagnosis,
+    ) -> DoctorCheck:
+        """Convert diagnosis result to DoctorCheck."""
+        details: list[str] = []
+        addr = f"{ctx.redsocks_bind_host}:{ctx.redsocks_bind_port}"
+
+        match diagnosis.state:
+            case RedsocksState.FREE:
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.OK,
+                    message=f"{addr} available",
+                    fixable=False,
+                )
+
+            case RedsocksState.PYSPOTPROXY_REDSOCKS:
+                listener = diagnosis.listener
+                if listener:
+                    details.append(f"PID        {listener.pid or 'N/A'}")
+                    details.append(f"User       {listener.username or 'N/A'}")
+                    if listener.executable:
+                        details.append(f"Binary     {listener.executable}")
+                    details.append(f"Config     {listener.config_path or 'N/A'}")
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.OK,
+                    message=f"{addr} pyspotproxy redsocks running",
+                    fixable=False,
+                    details=tuple(details),
+                )
+
+            case RedsocksState.SYSTEM_REDSOCKS:
+                listener = diagnosis.listener
+                service = diagnosis.systemd_service
+                if listener:
+                    details.append(f"PID        {listener.pid or 'N/A'}")
+                    details.append(f"User       {listener.username or 'N/A'}")
+                    if listener.executable:
+                        details.append(f"Binary     {listener.executable}")
+                    details.append(f"Config     {listener.config_path or '/etc/redsocks.conf'}")
+                    if listener.ppid == 1:
+                        details.append("Parent     PID 1 (systemd)")
+                if service and service.is_installed:
+                    status_parts = []
+                    if service.is_active:
+                        status_parts.append("active")
+                    if service.is_enabled:
+                        status_parts.append("enabled")
+                    if status_parts:
+                        details.append(f"Service    redsocks.service ({', '.join(status_parts)})")
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.WARNING,
+                    message="System redsocks service occupying SpotProxy port",
+                    fixable=True,
+                    details=tuple(details),
+                )
+
+            case RedsocksState.OTHER_PROCESS:
+                listener = diagnosis.listener
+                if listener:
+                    details.append(f"PID        {listener.pid or 'N/A'}")
+                    details.append(f"Process    {listener.process_name or 'N/A'}")
+                    details.append(f"User       {listener.username or 'N/A'}")
+                    if listener.executable:
+                        details.append(f"Binary     {listener.executable}")
+                    if listener.command:
+                        cmd_short = " ".join(listener.command[:5])
+                        if len(cmd_short) > 50:
+                            cmd_short = cmd_short[:50] + "..."
+                        details.append(f"Command    {cmd_short}")
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.ERROR,
+                    message=f"{addr} occupied by unrelated process",
+                    fixable=False,
+                    details=tuple(details),
+                )
+
+            case RedsocksState.UNKNOWN_PROCESS:
+                if full_diagnosis.permission_limited:
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.WARNING,
+                        message=f"{addr} occupied (owner hidden without elevated privileges)",
+                        fixable=False,
+                        details=("Elevated privileges required to identify the owning process.",),
+                    )
+                listener = diagnosis.listener
+                if listener:
+                    details.append(f"PID        {listener.pid or 'N/A'}")
+                    details.append(f"User       {listener.username or 'N/A'}")
+                return DoctorCheck(
+                    name=self.name,
+                    category=self.category,
+                    status=DoctorCheckStatus.WARNING,
+                    message=f"{addr} occupied by unidentified redsocks",
+                    fixable=False,
+                    details=tuple(details),
+                )
+
+
+class RoutingPortsCheck(Check):
+    """Check that routing ports are valid."""
+
+    def __init__(self, ports: tuple[int, ...]) -> None:
+        super().__init__("Routing ports", "Routing")
+        self.ports = ports
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        valid = all(1 <= p <= 65535 for p in self.ports)
+        if valid:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.OK,
+                message=", ".join(str(p) for p in self.ports),
+                fixable=False,
+            )
+        else:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message=f"Invalid ports: {self.ports}",
+                fixable=False,
+            )
+
+
+class MonitoringIntervalCheck(Check):
+    """Check monitoring interval is positive."""
+
+    def __init__(self, interval: int) -> None:
+        super().__init__("Monitoring interval", "Configuration")
+        self.interval = interval
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        if self.interval > 0:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.OK,
+                message=f"{self.interval} seconds",
+                fixable=False,
+            )
+        else:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message="Monitoring interval must be positive",
+                fixable=False,
+            )
+
+
+class SSHConfigCheck(Check):
+    """Check SSH configuration values."""
+
+    def __init__(self, timeout: int, retry_interval: int) -> None:
+        super().__init__("SSH timing", "Configuration")
+        self.timeout = timeout
+        self.retry_interval = retry_interval
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        errors = []
+        if self.timeout <= 0:
+            errors.append("ready_timeout must be positive")
+        if self.retry_interval <= 0:
+            errors.append("retry_interval must be positive")
+        if self.timeout < self.retry_interval:
+            errors.append("ready_timeout should be >= retry_interval")
+
+        if errors:
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message="; ".join(errors),
+                fixable=False,
+            )
+        return DoctorCheck(
+            name=self.name,
+            category=self.category,
+            status=DoctorCheckStatus.OK,
+            message=f"timeout={self.timeout}s, retry={self.retry_interval}s",
+            fixable=False,
+        )
+
+
+def get_all_checks(ctx: CheckContext) -> list[Check]:
+    """Get all diagnostic checks to run."""
+    checks: list[Check] = []
+
+    checks.append(OperatingSystemCheck())
+    checks.append(ExecutableCheck("OpenSSH", "ssh"))
+    checks.append(NftablesVersionCheck())
+    checks.append(RedsocksCheck())
+    checks.append(ExecutableCheck("sudo", "sudo"))
+
+    checks.append(SSHPrivateKeyCheck())
+    checks.append(SSHPublicKeyCheck())
+
+    for username in ctx.routing_users:
+        checks.append(RoutingUserCheck(username))
+
+    checks.append(SOCKSPortCheck())
+    checks.append(RedsocksPortCheck())
+    checks.append(RoutingPortsCheck(ctx.routing_ports))
+
+    return checks
