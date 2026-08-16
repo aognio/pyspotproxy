@@ -338,18 +338,49 @@ def tunnel_status(compute: GCPCompute, config: Config, console: CLIConsole) -> N
 
 
 def tunnel_check(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
-    """Test existing tunnel without starting a new one."""
-    managed = ManagedTunnel(config.ssh, config.tunnel)
-    healthy, observed_ip = managed.check()
+    """Deeply diagnose the existing tunnel without starting a new one."""
+    current_ip = _get_vm_public_ip(compute, config)
+    from .tunnel.diagnostics import TunnelDiagnoser
 
-    if healthy:
+    diagnosis = TunnelDiagnoser(
+        config.ssh,
+        config.tunnel,
+        config.proxy,
+    ).diagnose(current_ip)
+    if diagnosis.classification in {"PYSPOTPROXY_TUNNEL", "ADOPTABLE_MATCHING_TUNNEL"} and (
+        diagnosis.proxy is None or diagnosis.proxy.reachable
+    ):
         console.success("Tunnel is healthy")
-        if observed_ip:
-            console.kv("Exit IP", observed_ip)
+    elif diagnosis.classification == "NONE" and not is_supervisor_running() and not NftablesRouter().is_active():
+        console.info("SpotProxy is stopped; persistent tunnel is intentionally absent")
     else:
-        console.error("Tunnel is not healthy")
-        if observed_ip:
-            console.kv("Exit IP", observed_ip)
+        console.error("Persistent tunnel unavailable")
+    console.kv("VM", current_ip or "not running/not found")
+    console.kv("Classification", diagnosis.classification)
+    console.kv("Bind", f"{config.tunnel.bind_host}:{config.tunnel.bind_port}")
+    console.kv("Known hosts", diagnosis.known_hosts)
+    console.kv("SSH", "reachable" if diagnosis.ssh_reachable else "unreachable" if diagnosis.ssh_reachable is False else "not checked")
+    if diagnosis.info.pid:
+        console.kv("PID", str(diagnosis.info.pid))
+    if diagnosis.info.target_ip:
+        console.kv("Tunnel target", diagnosis.info.target_ip)
+    if diagnosis.proxy:
+        console.kv("Proxy", "verified" if diagnosis.proxy.reachable else f"failed: {diagnosis.proxy.error}")
+        if diagnosis.proxy.observed_ip:
+            console.kv("Observed exit IP", diagnosis.proxy.observed_ip)
+    if diagnosis.cause:
+        console.kv("Cause", diagnosis.cause)
+    if diagnosis.ssh_stderr:
+        console.kv("SSH stderr", diagnosis.ssh_stderr)
+    intentionally_stopped = (
+        diagnosis.classification == "NONE"
+        and not is_supervisor_running()
+        and not NftablesRouter().is_active()
+    )
+    if (
+        diagnosis.classification not in {"PYSPOTPROXY_TUNNEL", "ADOPTABLE_MATCHING_TUNNEL"}
+        and not intentionally_stopped
+    ):
         sys.exit(1)
 
 
@@ -913,6 +944,8 @@ def _create_doctor_context(config: Config, vm_public_ip: str | None = None) -> C
         ssh_port=config.ssh.port,
         supervisor_running=is_supervisor_running(),
         routing_active=router.is_active(),
+        proxy_check_url=config.proxy.check_url,
+        proxy_check_timeout=config.proxy.check_timeout,
     )
 
 

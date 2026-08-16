@@ -1,6 +1,7 @@
 import logging
 import subprocess
 import time
+from time import monotonic
 
 from fabric import Connection
 from invoke.exceptions import UnexpectedExit
@@ -48,6 +49,7 @@ class SSHProvisioner:
         _logger.debug("Checking SSH connectivity to %s@%s", self._config.username, host)
         command = self._host_keys.connection_command(host, "echo pyspotproxy-ready")
         _logger.debug("Executing: %s", format_command(command))
+        started = monotonic()
         try:
             result = subprocess.run(
                 command,
@@ -56,16 +58,28 @@ class SSHProvisioner:
                 check=False,
                 timeout=self._config.ready_timeout,
             )
+            elapsed = monotonic() - started
             _logger.debug(
-                "SSH connectivity exit_code=%s stdout=%s stderr=%s",
+                "SSH connectivity exit_code=%s elapsed=%.3fs stdout=%s stderr=%s",
                 result.returncode,
+                elapsed,
                 truncate_output(result.stdout),
                 truncate_output(result.stderr),
             )
-            return SSHStatus(reachable=result.returncode == 0)
+            return SSHStatus(
+                reachable=result.returncode == 0,
+                exit_code=result.returncode,
+                stdout=truncate_output(result.stdout),
+                stderr=truncate_output(result.stderr),
+                elapsed=elapsed,
+            )
         except subprocess.TimeoutExpired as exc:
             _logger.debug("SSH connectivity timed out: %s", exc)
-            return SSHStatus(reachable=False)
+            return SSHStatus(
+                reachable=False,
+                stderr=str(exc),
+                elapsed=monotonic() - started,
+            )
 
     def prepare_for_vm(
         self,

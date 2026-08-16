@@ -46,6 +46,8 @@ class CheckContext:
     ssh_port: int = 22
     supervisor_running: bool = False
     routing_active: bool = False
+    proxy_check_url: str = "https://ifconfig.me/ip"
+    proxy_check_timeout: int = 10
 
 
 class Check:
@@ -848,8 +850,9 @@ class ManagedTunnelHealthCheck(Check):
 
     def run(self, ctx: CheckContext) -> DoctorCheck:
         try:
-            from ..tunnel.ssh import ManagedTunnel
+            from ..tunnel.diagnostics import TunnelDiagnoser
             from ..config import SSHConfig, TunnelConfig
+            from ..config import ProxyConfig
 
             ssh_config = SSHConfig(
                 private_key=ctx.ssh_private_key,
@@ -864,12 +867,46 @@ class ManagedTunnelHealthCheck(Check):
                 server_alive_interval=15,
                 server_alive_count_max=3,
             )
-
-            managed = ManagedTunnel(ssh_config, tunnel_config)
-            info = managed.status()
+            diagnosis = TunnelDiagnoser(
+                ssh_config,
+                tunnel_config,
+                ProxyConfig(ctx.proxy_check_url, ctx.proxy_check_timeout),
+            ).diagnose(ctx.vm_public_ip)
+            info = diagnosis.info
+            details = [f"Classification  {diagnosis.classification}"]
+            if diagnosis.known_hosts != "not checked":
+                details.append(f"known_hosts    {diagnosis.known_hosts}")
+            if diagnosis.ssh_reachable is not None:
+                details.append(f"SSH            {'reachable' if diagnosis.ssh_reachable else 'unreachable'}")
+            if diagnosis.ssh_stderr:
+                details.append(f"SSH stderr     {diagnosis.ssh_stderr}")
+            if diagnosis.proxy:
+                details.append(f"Proxy          {'verified' if diagnosis.proxy.reachable else 'failed'}")
+                if diagnosis.proxy.observed_ip:
+                    details.append(f"Observed IP    {diagnosis.proxy.observed_ip}")
+            if diagnosis.cause:
+                details.append(f"Cause          {diagnosis.cause}")
 
             if info.running:
-                if info.owned_by_spotproxy:
+                if diagnosis.classification == "STALE_PYSPOTPROXY_TUNNEL":
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.ERROR,
+                        message="Stale persistent tunnel",
+                        fixable=ctx.supervisor_running,
+                        details=tuple(details),
+                    )
+                if diagnosis.proxy and not diagnosis.proxy.reachable:
+                    return DoctorCheck(
+                        name=self.name,
+                        category=self.category,
+                        status=DoctorCheckStatus.ERROR,
+                        message="Persistent tunnel SOCKS path failed",
+                        fixable=ctx.supervisor_running,
+                        details=tuple(details),
+                    )
+                if info.owned_by_spotproxy or diagnosis.classification == "ADOPTABLE_MATCHING_TUNNEL":
                     msg = f"running (PID {info.pid})"
                     if info.target_host:
                         msg += f" -> {info.target_host}"
@@ -881,6 +918,7 @@ class ManagedTunnelHealthCheck(Check):
                         status=DoctorCheckStatus.OK,
                         message=msg,
                         fixable=False,
+                        details=tuple(details),
                     )
                 else:
                     return DoctorCheck(
@@ -889,44 +927,28 @@ class ManagedTunnelHealthCheck(Check):
                         status=DoctorCheckStatus.ERROR,
                         message=f"Port occupied by unknown process (PID {info.pid}), not managed by spotproxy",
                         fixable=False,
+                        details=tuple(details),
                     )
-            else:
-                if ctx.vm_public_ip:
-                    return DoctorCheck(
-                        name=self.name,
-                        category=self.category,
-                        status=(
-                            DoctorCheckStatus.ERROR
-                            if ctx.supervisor_running or ctx.routing_active
-                            else DoctorCheckStatus.INFO
-                        ),
-                        message=(
-                            "Persistent PySpotProxy tunnel not running"
-                            if ctx.supervisor_running or ctx.routing_active
-                            else "stopped (no supervisor or active routing)"
-                        ),
-                        fixable=ctx.supervisor_running,
-                        details=(
-                            ("Routing    ERROR: active while tunnel is unavailable",)
-                            if ctx.routing_active
-                            else ()
-                        ),
-                    )
-                return DoctorCheck(
-                    name=self.name,
-                        category=self.category,
-                    status=(
-                        DoctorCheckStatus.ERROR
-                        if ctx.supervisor_running or ctx.routing_active
-                        else DoctorCheckStatus.INFO
-                    ),
-                    message=(
-                        "Persistent PySpotProxy tunnel not running"
-                        if ctx.supervisor_running or ctx.routing_active
-                        else "stopped (no supervisor or active routing)"
-                    ),
-                    fixable=False,
-                )
+            status = (
+                DoctorCheckStatus.ERROR
+                if ctx.supervisor_running or ctx.routing_active
+                else DoctorCheckStatus.INFO
+            )
+            message = (
+                "Persistent tunnel unavailable (not running)"
+                if status == DoctorCheckStatus.ERROR
+                else "stopped (no supervisor or active routing)"
+            )
+            if ctx.routing_active:
+                details.append("Routing        ERROR: active while tunnel is unavailable")
+            return DoctorCheck(
+                name=self.name,
+                category=self.category,
+                status=status,
+                message=message,
+                fixable=ctx.supervisor_running,
+                details=tuple(details),
+            )
 
         except ImportError:
             return DoctorCheck(

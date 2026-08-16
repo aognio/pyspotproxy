@@ -487,7 +487,10 @@ class ManagedTunnel:
         if not isinstance(timeout, (int, float)):
             timeout = 10
         deadline = started + timeout
+        poll_interval = 0.1
+        attempt = 0
         while time.monotonic() < deadline:
+            attempt += 1
             exit_code = proc.poll()
             if exit_code is not None:
                 stderr = self._read_stderr()
@@ -504,9 +507,15 @@ class ManagedTunnel:
                     f"  Elapsed: {elapsed:.2f}s\n"
                     f"  stderr: {stderr or '<empty>'}"
                 )
-            if self._is_port_listening():
+            listener = self._is_port_listening()
+            listener_pid = self._get_listener_pid() if listener else None
+            _logger.debug(
+                "TUNNEL readiness attempt=%s process_alive=%s listener=%s listener_pid=%s",
+                attempt, exit_code is None, listener, listener_pid or "<none>",
+            )
+            if listener:
                 break
-            time.sleep(0.25)
+            time.sleep(poll_interval)
         else:
             elapsed = time.monotonic() - started
             _logger.debug(
