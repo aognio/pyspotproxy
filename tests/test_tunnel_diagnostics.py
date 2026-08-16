@@ -19,7 +19,8 @@ def test_stopped_tunnel_is_diagnosed_without_network_probe() -> None:
     ssh_config, tunnel_config = configs()
     info = TunnelInfo(False, None, None, None, "127.0.0.1", 1080, False, None)
     with patch("pyspotproxy.tunnel.diagnostics.ManagedTunnel.status", return_value=info):
-        diagnosis = TunnelDiagnoser(ssh_config, tunnel_config).diagnose()
+        with patch.object(TunnelDiagnoser, "_inspect_listener", return_value=None):
+            diagnosis = TunnelDiagnoser(ssh_config, tunnel_config).diagnose()
 
     assert diagnosis.classification == "NONE"
     assert diagnosis.cause == "no persistent tunnel process"

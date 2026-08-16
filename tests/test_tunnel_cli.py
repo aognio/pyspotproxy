@@ -56,9 +56,10 @@ class TestManagedTunnelStatus:
 
         with patch("pyspotproxy.tunnel.ssh.load_tunnel_metadata", return_value=metadata):
             with patch.object(ManagedTunnel, "_is_port_listening", return_value=True):
-                with patch.object(ManagedTunnel, "_get_process_info", return_value="/usr/bin/ssh -N -D 127.0.0.1:1080 testuser@vm.example.com"):
-                    managed = ManagedTunnel(ssh_config, tunnel_config)
-                    info = managed.status()
+                with patch.object(ManagedTunnel, "_get_listener_pid", return_value=12345):
+                    with patch.object(ManagedTunnel, "_get_process_info", return_value="/usr/bin/ssh -N -D 127.0.0.1:1080 testuser@vm.example.com"):
+                        managed = ManagedTunnel(ssh_config, tunnel_config)
+                        info = managed.status()
 
                     assert info.running
                     assert info.pid == 12345

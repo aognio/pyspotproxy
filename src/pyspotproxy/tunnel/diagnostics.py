@@ -122,7 +122,7 @@ class TunnelDiagnoser:
             if current_vm_ip and info.target_ip != current_vm_ip:
                 return "STALE_PYSPOTPROXY_TUNNEL"
             return "PYSPOTPROXY_TUNNEL"
-        if listener and listener[3] and self._command_matches(listener[3], current_vm_ip):
+        if current_vm_ip and listener and listener[3] and self._command_matches(listener[3], current_vm_ip):
             return "ADOPTABLE_MATCHING_TUNNEL"
         return "FOREIGN_PROCESS"
 
