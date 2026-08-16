@@ -24,6 +24,7 @@ import time
 import socket
 import threading
 from threading import Event
+from pathlib import Path
 
 from .config import Config
 from .diagnostics import get_log_path, log_exception, log_process_context
@@ -59,9 +60,11 @@ class Supervisor:
         self._started = Event()
         self._exit_code = 0
         self._last_health: str | None = None
+        self._state = "CONVERGING"
         self._phase = "STARTING"
         self._phase_entered = time.monotonic()
         self._last_progress = self._phase_entered
+        self._last_progress_at = time.time()
         self._last_completed_phase = ""
         self._iteration = 0
         self._reconciler.progress_callback = self._update_phase
@@ -97,8 +100,14 @@ class Supervisor:
         )
         self._write_pid()
         self._update_phase("STARTING_CONTROL_SOCKET")
-        self._start_control_socket()
+        if not self._start_control_socket():
+            self._state = "FAILED"
+            self._exit_code = 1
+            self._notify_startup(startup_fd, False, "Control socket could not be initialized", iteration=0)
+            self._clear_pid()
+            return self._exit_code
         self._update_phase("ACQUIRING_LOCK")
+        _logger.debug("Supervisor bootstrap complete; control socket is authoritative")
 
         if console:
             console.detail(f"Supervisor PID {os.getpid()}")
@@ -119,7 +128,8 @@ class Supervisor:
                             "STATE %s -> %s", self._last_health, health
                         )
                     self._last_health = health
-                    self._update_phase("HEALTHY" if result.success else "DEGRADED")
+                    self._state = "OPERATIONAL" if result.success else "DEGRADED"
+                    self._update_phase("OPERATIONAL" if result.success else "DEGRADED")
                     _logger.debug(
                         "Reconciliation result changed=%s healthy=%s components=%s elapsed=%s",
                         getattr(result, "changed", 0),
@@ -146,6 +156,14 @@ class Supervisor:
                     )
                     if console:
                         console.detail(f"[{iteration}] ERROR: {e}")
+                    self._state = (
+                        "CONVERGING"
+                        if self._phase in {
+                            "CHECKING_VM", "PROVISIONING_VM", "WAITING_FOR_VM",
+                            "PREPARING_SSH", "WAITING_FOR_SSH",
+                        }
+                        else "DEGRADED"
+                    )
                     self._exit_code = 1
                 except Exception as e:
                     log_exception(_logger, "Unexpected reconciliation failure", e)
@@ -155,6 +173,7 @@ class Supervisor:
                         f"{type(e).__name__}: {e}",
                         iteration=iteration,
                     )
+                    self._state = "DEGRADED"
                     self._exit_code = 1
 
                 startup_fd = None
@@ -242,6 +261,7 @@ class Supervisor:
             self._phase = phase
             self._phase_entered = now
         self._last_progress = now
+        self._last_progress_at = time.time()
         try:
             write_supervisor_state(
                 pid=os.getpid(),
@@ -257,11 +277,14 @@ class Supervisor:
         except OSError as exc:
             _logger.debug("Could not write supervisor progress state: %s", exc)
 
-    def _start_control_socket(self) -> None:
+    def _start_control_socket(self) -> bool:
         from .runtime import get_runtime_paths as runtime_paths
         path = runtime_paths().control_socket
-        if not isinstance(path, (str, bytes, os.PathLike)):
-            return
+        if not isinstance(path, (str, bytes, Path)):
+            # Some embedders provide runtime paths without a control socket.
+            # The anonymous startup pipe remains a compatibility fallback.
+            _logger.debug("Control socket path unavailable; using startup pipe fallback")
+            return True
         try:
             path = os.fspath(path)
             if os.path.exists(path):
@@ -277,8 +300,10 @@ class Supervisor:
             )
             self._control_thread.start()
             _logger.debug("Control socket ready path=%s mode=0600", path)
+            return True
         except (OSError, TypeError) as exc:
             _logger.debug("Control socket unavailable path=%s error=%s", path, exc)
+            return False
 
     def _control_loop(self) -> None:
         while self._running.is_set() and self._control_socket is not None:
@@ -293,10 +318,16 @@ class Supervisor:
                     connection.recv(64)
                     state = {
                         "pid": os.getpid(),
+                        "state": self._state,
+                        "health": self._state,
+                        "operational": self._state == "OPERATIONAL",
                         "phase": self._phase,
                         "iteration": self._iteration,
                         "last_completed_phase": self._last_completed_phase,
                         "last_progress": self._last_progress,
+                        "phase_entered_at": self._phase_entered,
+                        "last_progress_at": self._last_progress_at,
+                        "log_path": str(get_log_path()),
                     }
                     connection.sendall(json.dumps(state).encode())
                 except OSError:

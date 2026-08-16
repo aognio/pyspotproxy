@@ -786,10 +786,11 @@ class MonitoringIntervalCheck(Check):
 class SSHConfigCheck(Check):
     """Check SSH configuration values."""
 
-    def __init__(self, timeout: int, retry_interval: int) -> None:
+    def __init__(self, timeout: int, retry_interval: int, probe_timeout: int = 3) -> None:
         super().__init__("SSH timing", "Configuration")
         self.timeout = timeout
         self.retry_interval = retry_interval
+        self.probe_timeout = probe_timeout
 
     def run(self, ctx: CheckContext) -> DoctorCheck:
         errors = []
@@ -797,6 +798,8 @@ class SSHConfigCheck(Check):
             errors.append("ready_timeout must be positive")
         if self.retry_interval <= 0:
             errors.append("retry_interval must be positive")
+        if self.probe_timeout <= 0:
+            errors.append("probe_timeout must be positive")
         if self.timeout < self.retry_interval:
             errors.append("ready_timeout should be >= retry_interval")
 
@@ -812,7 +815,7 @@ class SSHConfigCheck(Check):
             name=self.name,
             category=self.category,
             status=DoctorCheckStatus.OK,
-            message=f"timeout={self.timeout}s, retry={self.retry_interval}s",
+                message=f"timeout={self.timeout}s, retry={self.retry_interval}s, probe={self.probe_timeout}s",
             fixable=False,
         )
 

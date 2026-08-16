@@ -91,7 +91,8 @@ The complete supported 0.1 configuration is in `config.toml.example`:
 
 - `[cloud.gcp]`: project, zone, and region;
 - `[cloud.gcp.instance]`: VM name, machine type, image, disk, and Spot setting;
-- `[ssh]`: username, private/public key paths, SSH port, and readiness timing;
+- `[ssh]`: username, private/public key paths, SSH port, total readiness timing,
+  retry interval, and the short `probe_timeout` used for repeated SSH readiness checks;
 - `[monitoring]`: reconciliation interval in seconds;
 - `[tunnel]`: local SOCKS bind endpoint and SSH keepalive settings;
 - `[proxy]`: exit-IP check URL and timeout;

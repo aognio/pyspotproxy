@@ -257,6 +257,7 @@ class Reconciler:
         if not instance:
             _logger.info("VM does not exist, provisioning...")
             _logger.debug("VM decision: provision missing instance name=%s", name)
+            self._progress("PROVISIONING_VM")
             public_key = self._config.ssh.public_key.read_text().strip()
             instance = self._compute.create_instance(
                 ssh_username=self._config.ssh.username,
@@ -268,6 +269,7 @@ class Reconciler:
         if not health.running:
             _logger.info("VM is stopped, starting...")
             _logger.debug("VM decision: start existing stopped instance name=%s", name)
+            self._progress("WAITING_FOR_VM")
             self._compute.start_instance(instance)
             health = self._compute.health_by_instance_name(name)
 
@@ -287,6 +289,7 @@ class Reconciler:
             current_identity or "<unavailable>", previous_identity or "<none>",
             replacement, health.public_ip,
         )
+        self._progress("PREPARING_SSH")
         self._ssh_provisioner.prepare_for_vm(
             health.public_ip,
             replacement=replacement,

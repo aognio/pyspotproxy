@@ -56,7 +56,7 @@ class SSHProvisioner:
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=self._config.ready_timeout,
+                timeout=self._config.probe_timeout,
             )
             elapsed = monotonic() - started
             _logger.debug(
@@ -105,7 +105,9 @@ class SSHProvisioner:
     def wait_until_ready(self, host: str) -> None:
         timeout = self._config.ready_timeout
         retry_interval = self._config.retry_interval
-        elapsed = 0
+        started = monotonic()
+        elapsed = 0.0
+        attempt = 0
         _logger.debug(
             "Waiting up to %ss for SSH readiness host=%s retry_interval=%ss",
             timeout,
@@ -114,11 +116,34 @@ class SSHProvisioner:
         )
 
         while elapsed < timeout:
-            if self.test(host).reachable:
+            attempt += 1
+            attempt_started = monotonic()
+            status = self.test(host)
+            if status.reachable:
+                _logger.debug(
+                    "SSH readiness attempt=%s result=ready probe_elapsed=%.2fs total_elapsed=%.2fs",
+                    attempt, status.elapsed or (monotonic() - attempt_started), monotonic() - started,
+                )
                 return
-
-            time.sleep(retry_interval)
-            elapsed += retry_interval
+            stderr = (status.stderr or "").lower()
+            if "refused" in stderr:
+                result = "refused"
+            elif "timed out" in stderr or "timeout" in stderr:
+                result = "timeout"
+            elif "host key" in stderr or "known_hosts" in stderr:
+                result = "host-key"
+            elif "permission denied" in stderr or "authentication" in stderr:
+                result = "authentication"
+            else:
+                result = "other"
+            elapsed = monotonic() - started
+            _logger.debug(
+                "SSH readiness attempt=%s result=%s probe_elapsed=%.2fs total_elapsed=%.2fs stderr=%s",
+                attempt, result, status.elapsed or 0.0, elapsed, status.stderr or "<empty>",
+            )
+            if elapsed >= timeout:
+                break
+            time.sleep(min(retry_interval, timeout - elapsed))
 
         raise SSHTimeoutError(
             f"SSH not ready on {host} after {timeout} seconds"

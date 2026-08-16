@@ -65,7 +65,7 @@ class SSHHostKeyManager:
             "-p", str(self._config.port),
             *self.host_key_options(),
             "-o", "BatchMode=yes",
-            "-o", f"ConnectTimeout={self._config.ready_timeout}",
+            "-o", f"ConnectTimeout={self._config.probe_timeout}",
             f"{self._config.username}@{host}",
             remote_command,
         ]

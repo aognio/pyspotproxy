@@ -19,6 +19,7 @@ public_key = "~/.ssh/your_private_key.pub"
 port = 22
 ready_timeout = 60
 retry_interval = 2
+probe_timeout = 3
 
 [monitoring]
 interval = 10

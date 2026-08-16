@@ -35,6 +35,7 @@ class SSHConfig:
     port: int = 22
     ready_timeout: int = 60
     retry_interval: int = 2
+    probe_timeout: int = 3
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ class Config:
             port=ssh_data.get("port", 22),
             ready_timeout=ssh_data.get("ready_timeout", 60),
             retry_interval=ssh_data.get("retry_interval", 2),
+            probe_timeout=ssh_data.get("probe_timeout", 3),
         )
 
         monitoring_data = data.get("monitoring", {})
@@ -179,4 +181,3 @@ class Config:
             cli=cli_config,
             routing=routing_config,
         )
- 

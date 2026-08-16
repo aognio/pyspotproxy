@@ -2,7 +2,7 @@ import argparse
 import json
 import logging
 import os
-import select
+import socket
 import signal
 import sys
 import time
@@ -42,6 +42,87 @@ from .supervisor import (
 )
 from .tunnel import SSHTunnel, TunnelError
 from .tunnel.ssh import ManagedTunnel
+
+
+STARTUP_EXPECTED_SECONDS = 30
+STARTUP_MAX_WAIT_SECONDS = 150
+STARTUP_POLL_SECONDS = 1
+BOOTSTRAP_WAIT_SECONDS = 10
+
+
+def _control_status() -> dict[str, object] | None:
+    """Read the supervisor's cheap runtime snapshot, if it is available."""
+    path = get_runtime_paths().control_socket
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+            control.settimeout(1)
+            control.connect(str(path))
+            control.sendall(b"status\n")
+            data = control.recv(8192)
+        return json.loads(data.decode())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ProcessLookupError, PermissionError):
+        return False
+
+
+def _format_startup_state(state: dict[str, object]) -> str:
+    phase = state.get("phase", "unknown")
+    status = state.get("state", "CONVERGING")
+    iteration = state.get("iteration", 0)
+    return f"state={status.lower()} phase={phase} pass={iteration}"
+
+
+def _wait_for_operational_readiness(
+    config: Config,
+    console: CLIConsole,
+    pid: int,
+    *,
+    verbose: bool,
+) -> tuple[str, dict[str, object] | None]:
+    """Wait for operational state without confusing patience with health."""
+    started = time.monotonic()
+    concern_reported = False
+    last_phase = None
+    state: dict[str, object] | None = None
+
+    while time.monotonic() - started < STARTUP_MAX_WAIT_SECONDS:
+        elapsed = time.monotonic() - started
+        if not _process_alive(pid):
+            return "FAILED", state
+
+        state = _control_status()
+        if state:
+            phase = state.get("phase")
+            if verbose and phase != last_phase:
+                console.debug(
+                    f"startup phase={phase} elapsed={elapsed:.1f}s "
+                    f"{_format_startup_state(state)}"
+                )
+                last_phase = phase
+            if state.get("state") == "OPERATIONAL" or state.get("operational") is True:
+                return "OPERATIONAL", state
+            if state.get("state") == "FAILED":
+                return "FAILED", state
+            if state.get("state") == "DEGRADED":
+                return "DEGRADED", state
+
+        if elapsed >= STARTUP_EXPECTED_SECONDS and not concern_reported:
+            concern_reported = True
+            console.warning("SpotProxy is taking longer than usual to become ready")
+            if state:
+                console.detail(f"  {_format_startup_state(state)} elapsed={elapsed:.0f}s")
+            console.detail("  Still waiting for operational readiness...")
+
+        time.sleep(STARTUP_POLL_SECONDS)
+
+    return "CONVERGING", state
 
 
 def service_status(config: Config, console: CLIConsole) -> None:
@@ -146,8 +227,11 @@ def service_start(
         log_path=get_log_path(),
     )
     log.debug(
-        "SUPERVISOR launch mode=%s startup_timeout=30s log=%s",
+        "SUPERVISOR launch mode=%s bootstrap_timeout=%ss expected_readiness=%ss max_readiness=%ss log=%s",
         "foreground" if foreground else "background",
+        BOOTSTRAP_WAIT_SECONDS,
+        STARTUP_EXPECTED_SECONDS,
+        STARTUP_MAX_WAIT_SECONDS,
         get_log_path(),
     )
 
@@ -200,80 +284,66 @@ def service_start(
 
     os.close(write_fd)
     log.debug(
-        "SUPERVISOR spawned pid=%s handshake=waiting timeout=30s log=%s",
+        "SUPERVISOR spawned pid=%s bootstrap=waiting timeout=%ss log=%s",
         pid,
+        BOOTSTRAP_WAIT_SECONDS,
         get_log_path(),
     )
-    exit_code = 1
-    startup_message = "Supervisor did not report startup"
-    ready = []
-    startup_deadline = time.monotonic() + 30
-    last_phase = None
-    while time.monotonic() < startup_deadline:
-        ready, _, _ = select.select([read_fd], [], [], 0.5)
-        if ready:
+    bootstrap_deadline = time.monotonic() + BOOTSTRAP_WAIT_SECONDS
+    bootstrap_state = None
+    while time.monotonic() < bootstrap_deadline:
+        if not _process_alive(pid):
             break
-        if verbose:
-            from .runtime import read_supervisor_state
-            state = read_supervisor_state() or {}
-            phase = state.get("phase")
-            if phase and phase != last_phase:
-                elapsed = max(0.0, time.time() - float(state.get("updated_at", time.time())))
-                console.detail(
-                    f"startup phase={phase} iteration={state.get('iteration', 0)} "
-                    f"progress_age={elapsed:.1f}s"
-                )
-                last_phase = phase
-    if ready:
-        with os.fdopen(read_fd) as startup_pipe:
-            line = startup_pipe.readline()
-        try:
-            startup = json.loads(line)
-            exit_code = 0 if startup.get("success") else 1
-            startup_message = startup.get("message", startup_message)
-            log.debug("SUPERVISOR handshake received payload=%s", startup)
-            console.detail(
-                "Supervisor PID %s; handshake=%s; timeout=30s; log=%s"
-                % (startup.get("pid", pid), startup.get("handshake", "unknown"), startup.get("log_path", get_log_path()))
-            )
-        except json.JSONDecodeError:
-            startup_message = line.strip() or startup_message
-            log.error("SUPERVISOR handshake invalid payload=%r", line)
-            if verbose:
-                console.print()
-                console.print(diagnose_startup_failure(config, pid, line.strip()))
-    else:
+        bootstrap_state = _control_status()
+        if bootstrap_state is not None:
+            break
+        time.sleep(0.2)
+
+    try:
         os.close(read_fd)
-        try:
-            os.kill(pid, 0)
-            child_state = "alive"
-        except OSError:
-            child_state = "dead"
-        log.error(
-            "SUPERVISOR handshake timeout=30s child_pid=%s child=%s log=%s",
-            pid,
-            child_state,
-            get_log_path(),
-        )
-        console.detail(
-            f"Supervisor PID {pid}; handshake=timeout; child={child_state}; log={get_log_path()}"
-        )
+    except OSError:
+        pass
+
+    if bootstrap_state is None:
+        log.error("SUPERVISOR bootstrap failed pid=%s log=%s", pid, get_log_path())
+        console.error("SpotProxy supervisor failed to initialize")
         if verbose:
             console.print()
             console.print(diagnose_startup_failure(config, pid))
-
-    if ready and exit_code != 0 and verbose and startup_message:
-        console.print()
-        console.print(diagnose_startup_failure(config, pid, startup_message))
-
-    if exit_code == 0:
-        console.success("SpotProxy started")
-        console.detail(startup_message)
-        console.print()
-        service_status(config, console)
-    else:
-        console.error(f"SpotProxy startup degraded: {startup_message}")
         sys.exit(1)
+
+    console.success(f"SpotProxy supervisor started (PID {pid})")
+    console.detail(f"  State: {_format_startup_state(bootstrap_state)}")
+    console.detail(f"  Log: {get_log_path()}")
+    log.debug("SUPERVISOR bootstrap confirmed via control socket state=%s", bootstrap_state)
+
+    readiness, final_state = _wait_for_operational_readiness(
+        config, console, pid, verbose=verbose
+    )
+    if readiness == "FAILED":
+        console.error("SpotProxy supervisor stopped while becoming ready")
+        if verbose:
+            console.print()
+            console.print(diagnose_startup_failure(config, pid))
+        sys.exit(1)
+
+    if readiness == "DEGRADED":
+        console.error("SpotProxy became degraded during startup")
+        if verbose:
+            console.print()
+            console.print(diagnose_startup_failure(config, pid))
+        sys.exit(1)
+
+    if readiness == "OPERATIONAL":
+        console.success("SpotProxy operational")
+        if final_state:
+            console.detail(f"  {_format_startup_state(final_state)}")
+    else:
+        console.warning("SpotProxy is still converging")
+        console.detail(
+            f"  Supervisor remains active and will continue reconciliation in background."
+        )
+        console.detail("  Run `pyspotproxy status` to check progress.")
 
 
 def service_stop(config: Config, console: CLIConsole) -> None:
