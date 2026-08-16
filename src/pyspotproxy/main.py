@@ -14,6 +14,7 @@ from .config import Config
 from .config_editor import ConfigEditor
 from .diagnostics import (
     configure_logging,
+    diagnose_startup_failure,
     disable_terminal_logging,
     get_log_path,
     log_exception,
@@ -205,7 +206,24 @@ def service_start(
     )
     exit_code = 1
     startup_message = "Supervisor did not report startup"
-    ready, _, _ = select.select([read_fd], [], [], 30)
+    ready = []
+    startup_deadline = time.monotonic() + 30
+    last_phase = None
+    while time.monotonic() < startup_deadline:
+        ready, _, _ = select.select([read_fd], [], [], 0.5)
+        if ready:
+            break
+        if verbose:
+            from .runtime import read_supervisor_state
+            state = read_supervisor_state() or {}
+            phase = state.get("phase")
+            if phase and phase != last_phase:
+                elapsed = max(0.0, time.time() - float(state.get("updated_at", time.time())))
+                console.detail(
+                    f"startup phase={phase} iteration={state.get('iteration', 0)} "
+                    f"progress_age={elapsed:.1f}s"
+                )
+                last_phase = phase
     if ready:
         with os.fdopen(read_fd) as startup_pipe:
             line = startup_pipe.readline()
@@ -221,6 +239,9 @@ def service_start(
         except json.JSONDecodeError:
             startup_message = line.strip() or startup_message
             log.error("SUPERVISOR handshake invalid payload=%r", line)
+            if verbose:
+                console.print()
+                console.print(diagnose_startup_failure(config, pid, line.strip()))
     else:
         os.close(read_fd)
         try:
@@ -237,6 +258,13 @@ def service_start(
         console.detail(
             f"Supervisor PID {pid}; handshake=timeout; child={child_state}; log={get_log_path()}"
         )
+        if verbose:
+            console.print()
+            console.print(diagnose_startup_failure(config, pid))
+
+    if ready and exit_code != 0 and verbose and startup_message:
+        console.print()
+        console.print(diagnose_startup_failure(config, pid, startup_message))
 
     if exit_code == 0:
         console.success("SpotProxy started")

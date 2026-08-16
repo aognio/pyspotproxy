@@ -20,12 +20,15 @@ import json
 import os
 import signal
 import select
+import time
+import socket
+import threading
 from threading import Event
 
 from .config import Config
 from .diagnostics import get_log_path, log_exception, log_process_context
 from .reconcile import ReconciliationError, Reconciler
-from .runtime import get_runtime_paths
+from .runtime import get_runtime_paths, write_supervisor_state
 
 
 _logger = logging.getLogger(__name__)
@@ -56,6 +59,14 @@ class Supervisor:
         self._started = Event()
         self._exit_code = 0
         self._last_health: str | None = None
+        self._phase = "STARTING"
+        self._phase_entered = time.monotonic()
+        self._last_progress = self._phase_entered
+        self._last_completed_phase = ""
+        self._iteration = 0
+        self._reconciler.progress_callback = self._update_phase
+        self._control_socket: socket.socket | None = None
+        self._control_thread: threading.Thread | None = None
 
     def run(self, console=None, startup_fd: int | None = None) -> int:
         """Run the supervisor loop.
@@ -69,6 +80,7 @@ class Supervisor:
         self._running.set()
         self._stop_event.clear()
         self._started.set()
+        self._update_phase("STARTING")
 
         _logger.info("Supervisor starting, interval=%ds", self._interval)
         log_process_context(
@@ -84,6 +96,9 @@ class Supervisor:
             startup_fd is not None,
         )
         self._write_pid()
+        self._update_phase("STARTING_CONTROL_SOCKET")
+        self._start_control_socket()
+        self._update_phase("ACQUIRING_LOCK")
 
         if console:
             console.detail(f"Supervisor PID {os.getpid()}")
@@ -92,6 +107,8 @@ class Supervisor:
         try:
             while self._running.is_set():
                 iteration += 1
+                self._iteration = iteration
+                self._update_phase("RECONCILING")
                 _logger.debug("Reconciliation pass #%d", iteration)
 
                 try:
@@ -102,6 +119,7 @@ class Supervisor:
                             "STATE %s -> %s", self._last_health, health
                         )
                     self._last_health = health
+                    self._update_phase("HEALTHY" if result.success else "DEGRADED")
                     _logger.debug(
                         "Reconciliation result changed=%s healthy=%s components=%s elapsed=%s",
                         getattr(result, "changed", 0),
@@ -140,12 +158,15 @@ class Supervisor:
                     self._exit_code = 1
 
                 startup_fd = None
+                self._update_phase("SLEEPING")
                 _logger.debug(
                     "Sleeping %ss before next reconciliation pass",
                     max(0, self._interval),
                 )
                 self._wait_for_interval()
         finally:
+            self._update_phase("STOPPING")
+            self._stop_control_socket()
             _logger.info("Supervisor stopping cleanly")
             self._clear_pid()
         return self._exit_code
@@ -212,6 +233,91 @@ class Supervisor:
         try:
             paths.supervisor_pid.unlink(missing_ok=True)
         except OSError:
+            pass
+
+    def _update_phase(self, phase: str) -> None:
+        now = time.monotonic()
+        if phase != self._phase:
+            self._last_completed_phase = self._phase
+            self._phase = phase
+            self._phase_entered = now
+        self._last_progress = now
+        try:
+            write_supervisor_state(
+                pid=os.getpid(),
+                ppid=os.getppid(),
+                phase=self._phase,
+                phase_entered=self._phase_entered,
+                last_progress=self._last_progress,
+                last_progress_at=time.time(),
+                iteration=self._iteration,
+                last_completed_phase=self._last_completed_phase,
+                updated_at=time.time(),
+            )
+        except OSError as exc:
+            _logger.debug("Could not write supervisor progress state: %s", exc)
+
+    def _start_control_socket(self) -> None:
+        from .runtime import get_runtime_paths as runtime_paths
+        path = runtime_paths().control_socket
+        if not isinstance(path, (str, bytes, os.PathLike)):
+            return
+        try:
+            path = os.fspath(path)
+            if os.path.exists(path):
+                os.unlink(path)
+            control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            control.bind(path)
+            os.chmod(path, 0o600)
+            control.listen(4)
+            control.settimeout(0.2)
+            self._control_socket = control
+            self._control_thread = threading.Thread(
+                target=self._control_loop, name="pyspotproxy-control", daemon=True
+            )
+            self._control_thread.start()
+            _logger.debug("Control socket ready path=%s mode=0600", path)
+        except (OSError, TypeError) as exc:
+            _logger.debug("Control socket unavailable path=%s error=%s", path, exc)
+
+    def _control_loop(self) -> None:
+        while self._running.is_set() and self._control_socket is not None:
+            try:
+                connection, _ = self._control_socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with connection:
+                try:
+                    connection.recv(64)
+                    state = {
+                        "pid": os.getpid(),
+                        "phase": self._phase,
+                        "iteration": self._iteration,
+                        "last_completed_phase": self._last_completed_phase,
+                        "last_progress": self._last_progress,
+                    }
+                    connection.sendall(json.dumps(state).encode())
+                except OSError:
+                    pass
+
+    def _stop_control_socket(self) -> None:
+        control = self._control_socket
+        self._control_socket = None
+        if control is not None:
+            try:
+                control.close()
+            except OSError:
+                pass
+        if self._control_thread is not None:
+            self._control_thread.join(timeout=1)
+        try:
+            from .runtime import get_runtime_paths as runtime_paths
+            path = runtime_paths().control_socket
+            if isinstance(path, (str, bytes, os.PathLike)):
+                os.unlink(os.fspath(path))
+        except (FileNotFoundError, OSError, TypeError):
             pass
 
 

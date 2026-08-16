@@ -7,13 +7,15 @@ import os
 import platform
 import re
 import shlex
+import subprocess
+import socket
 import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from .runtime import get_runtime_paths
+from .runtime import get_runtime_paths, read_supervisor_state
 
 
 _LOGGER_PREFIX = "pyspotproxy"
@@ -218,6 +220,101 @@ def configure_logging(verbose: bool) -> Path:
         logger.addHandler(stream_handler)
 
     return log_path
+
+
+def diagnose_startup_failure(config, child_pid: int, partial_handshake: str = "") -> str:
+    """Collect actionable evidence when a background supervisor misses startup."""
+    paths = get_runtime_paths()
+    now = time.time()
+    lines = ["Startup diagnosis", "", "Supervisor"]
+    details: dict[str, str] = {"PID": str(child_pid)}
+    alive = False
+    try:
+        os.kill(child_pid, 0)
+        alive = True
+    except OSError:
+        pass
+    details["State"] = "alive" if alive else "dead"
+    try:
+        ps = subprocess.run(
+            ["ps", "-o", "pid=,ppid=,uid=,gid=,stat=,lstart=,etime=,args=", "-p", str(child_pid)],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+        process_line = redact_text(ps.stdout.strip())
+        if process_line:
+            details["Process"] = process_line
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        details["Process"] = f"inspection failed: {exc}"
+
+    state = read_supervisor_state() or {}
+    phase = str(state.get("phase", "unknown"))
+    details["Phase"] = phase
+    if state.get("last_progress_at"):
+        age = max(0.0, now - float(state["last_progress_at"]))
+        details["Last progress"] = f"{age:.1f}s ago"
+    if state.get("last_completed_phase"):
+        details["Last completed"] = str(state["last_completed_phase"])
+    details["Iteration"] = str(state.get("iteration", "unknown"))
+    details["Lock"] = "present" if paths.supervisor_lock.exists() else "absent"
+    details["PID metadata"] = "matches" if paths.supervisor_pid.exists() else "absent"
+    control_state = "unavailable"
+    if paths.control_socket.exists():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+                control.settimeout(1)
+                control.connect(str(paths.control_socket))
+                control.sendall(b"status\n")
+                response = control.recv(4096).decode(errors="replace")
+            control_state = f"responding ({redact_text(response)})"
+        except OSError as exc:
+            control_state = f"stale/unresponsive ({exc})"
+    details["Control socket"] = control_state
+    details["Handshake transport"] = "anonymous startup pipe"
+    if partial_handshake:
+        details["Handshake"] = redact_text(partial_handshake)
+    for key, value in details.items():
+        lines.append(f"  {key:<16}{value}")
+
+    lines.extend(["", "Log"])
+    log_path = paths.supervisor_log
+    lines.append(f"  Path             {log_path}")
+    if log_path.exists():
+        try:
+            stat = log_path.stat()
+            age = max(0.0, now - stat.st_mtime)
+            lines.append(f"  Size             {stat.st_size} bytes")
+            lines.append(f"  Last activity    {age:.1f}s ago")
+            tail = log_path.read_text(errors="replace").splitlines()[-30:]
+            if tail:
+                lines.extend(["  ---- supervisor log tail ----"])
+                lines.extend(f"  {redact_text(line)}" for line in tail)
+                lines.append("  ---- end log tail ----")
+        except OSError as exc:
+            lines.append(f"  Read error        {exc}")
+    else:
+        lines.append("  State            file does not exist")
+
+    lines.extend(["", "Component snapshot"])
+    try:
+        from .reconcile import Reconciler
+        snapshot = Reconciler(config, verbose=True).inspect()
+        lines.extend([
+            f"  VM               {snapshot.vm.state.value} {snapshot.vm.public_ip or ''}".rstrip(),
+            f"  Tunnel           {snapshot.tunnel.state.value} PID {snapshot.tunnel.pid or 'none'}",
+            f"  Redsocks         {snapshot.redsocks.state.value}",
+            f"  Routing          {snapshot.routing.state.value}",
+            f"  Supervisor       {'alive' if snapshot.supervisor_running else 'absent'}",
+        ])
+    except Exception as exc:
+        lines.append(f"  Snapshot failed   {type(exc).__name__}: {redact_text(str(exc))}")
+
+    if alive and phase in {"STARTING", "ACQUIRING_LOCK", "RECONCILING"}:
+        lines.extend(["", "Likely cause", "  Supervisor is alive but startup handshake has not completed."])
+        if details.get("Control socket") == "unavailable":
+            lines.append("  Control plane is unavailable; inspect the phase and log tail above.")
+    elif not alive:
+        lines.extend(["", "Likely cause", "  Supervisor exited before completing startup."])
+    return "\n".join(lines)
 
 
 def disable_terminal_logging() -> None:

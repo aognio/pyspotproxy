@@ -124,6 +124,7 @@ class Reconciler:
 
     def _inspect_vm(self) -> VmState:
         """Inspect Spot VM state."""
+        self._progress("CHECKING_VM")
         name = self._config.cloud.gcp.instance.name
         _logger.debug("VM inspection started name=%s", name)
         try:
@@ -248,6 +249,7 @@ class Reconciler:
         If the VM was preempted (has a new IP), detects this condition.
         """
         name = self._config.cloud.gcp.instance.name
+        self._progress("CHECKING_VM")
         previous_identity = (load_vm_identity() or {}).get("instance_id")
         instance = self._compute.get_instance(name)
         provisioned = instance is None
@@ -294,6 +296,7 @@ class Reconciler:
 
         ssh_status = self._ssh_provisioner.test(health.public_ip)
         if not ssh_status.reachable:
+            self._progress("WAITING_FOR_SSH")
             _logger.info("Waiting for SSH to become reachable...")
             self._ssh_provisioner.wait_until_ready(health.public_ip)
         else:
@@ -313,6 +316,7 @@ class Reconciler:
 
         Detects stale tunnels (pointing to old VM IP after preemption).
         """
+        self._progress("CHECKING_TUNNEL")
         name = self._config.cloud.gcp.instance.name
         instance = self._compute.get_instance(name)
         if not instance:
@@ -353,6 +357,7 @@ class Reconciler:
             )
 
         _logger.info("Starting tunnel to %s", current_ip)
+        self._progress("STARTING_TUNNEL")
         _logger.debug("Tunnel decision: create or replace persistent tunnel")
         try:
             self._managed_tunnel.start(health.public_ip, current_ip)
@@ -366,6 +371,7 @@ class Reconciler:
 
     def reconcile_proxy(self) -> ReconciliationResult:
         """Verify the proxy path works: tunnel + exit IP matches VM IP."""
+        self._progress("VERIFYING_PROXY")
         name = self._config.cloud.gcp.instance.name
         instance = self._compute.get_instance(name)
         if not instance:
@@ -400,6 +406,7 @@ class Reconciler:
 
     def reconcile_redsocks(self) -> ReconciliationResult:
         """Ensure the system redsocks service is configured and healthy."""
+        self._progress("CHECKING_REDSOCKS")
         if self._redsocks.is_healthy():
             _logger.debug("Redsocks service healthy; no action required")
             return ReconciliationResult(success=True, message="redsocks service healthy")
@@ -436,6 +443,7 @@ class Reconciler:
             enable_routing: If True, ensure routing is active.
                           If False, ensure routing is disabled.
         """
+        self._progress("RECONCILING_ROUTING")
         config_uids = []
         for username in self._config.routing.users:
             try:
@@ -490,6 +498,7 @@ class Reconciler:
                            path is unhealthy to avoid black-holing configured users.
         """
         started = time.monotonic()
+        self._progress("RECONCILING")
         _logger.debug(
             "Reconciliation pass started enable_routing=%s verbose=%s",
             enable_routing,
@@ -549,6 +558,11 @@ class Reconciler:
             components["vm"], components["tunnel"], components["redsocks"], components["routing"], elapsed,
         )
         return result
+
+    def _progress(self, phase: str) -> None:
+        callback = getattr(self, "progress_callback", None)
+        if callback is not None:
+            callback(phase)
 
     def _read_supervisor_pid(self) -> int | None:
         """Read the supervisor PID from the runtime file."""

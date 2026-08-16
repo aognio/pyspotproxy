@@ -21,6 +21,8 @@ class RuntimePaths(NamedTuple):
     supervisor_lock: Path
     supervisor_log: Path
     vm_identity: Path
+    supervisor_state: Path
+    control_socket: Path
 
 
 class RuntimeError(Exception):
@@ -173,7 +175,28 @@ def get_runtime_paths(env: dict[str, str] | None = None) -> RuntimePaths:
         supervisor_lock=runtime_dir / "supervisor.lock",
         supervisor_log=runtime_dir / "pyspotproxy.log",
         vm_identity=runtime_dir / "vm-identity.json",
+        supervisor_state=runtime_dir / "supervisor-state.json",
+        control_socket=runtime_dir / "control.sock",
     )
+
+
+def write_supervisor_state(**values: object) -> None:
+    """Write a small heartbeat/state record for startup diagnostics."""
+    path = get_runtime_paths().supervisor_state
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w") as handle:
+        json.dump(values, handle)
+    temporary.replace(path)
+
+
+def read_supervisor_state() -> dict[str, object] | None:
+    """Read the supervisor heartbeat without trusting it as proof of liveness."""
+    try:
+        with get_runtime_paths().supervisor_state.open() as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def load_vm_identity() -> dict[str, str] | None:
