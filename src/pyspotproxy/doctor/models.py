@@ -21,6 +21,7 @@ class DoctorCheck:
     message: str
     fixable: bool = False
     details: tuple[str, ...] = ()
+    repair_decision: object | None = None
 
     def is_healthy(self) -> bool:
         """Returns True if the check passed or is just a warning."""

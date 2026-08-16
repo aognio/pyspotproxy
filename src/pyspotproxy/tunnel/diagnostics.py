@@ -28,6 +28,11 @@ class TunnelDiagnosis:
     listener_command: tuple[str, ...] | None = None
     ssh_reachable: bool | None = None
     ssh_exit_code: int | None = None
+    ssh_classification: str | None = None
+    ssh_attempt: int | None = None
+    vm_instance_id: str | None = None
+    vm_previous_instance_id: str | None = None
+    vm_identity_status: str = "UNKNOWN"
     ssh_stderr: str = ""
     known_hosts: str = "not checked"
     proxy: ProxyStatus | None = None
@@ -47,7 +52,14 @@ class TunnelDiagnoser:
         self._tunnel_config = tunnel_config
         self._proxy_config = proxy_config or ProxyConfig()
 
-    def diagnose(self, current_vm_ip: str | None = None) -> TunnelDiagnosis:
+    def diagnose(
+        self,
+        current_vm_ip: str | None = None,
+        *,
+        vm_instance_id: str | None = None,
+        previous_instance_id: str | None = None,
+        vm_identity_status: str = "UNKNOWN",
+    ) -> TunnelDiagnosis:
         _logger.debug(
             "TUNNEL diagnosis started endpoint=%s:%s current_vm=%s",
             self._tunnel_config.bind_host,
@@ -61,7 +73,7 @@ class TunnelDiagnoser:
 
         ssh_status = None
         if current_vm_ip:
-            ssh_status = SSHProvisioner(self._ssh_config).test(current_vm_ip)
+            ssh_status = SSHProvisioner(self._ssh_config).test(current_vm_ip, read_only=True)
 
         proxy = None
         if info.running and info.owned_by_spotproxy and current_vm_ip:
@@ -82,6 +94,11 @@ class TunnelDiagnoser:
             listener_command=listener[3] if listener else None,
             ssh_reachable=ssh_status.reachable if ssh_status else None,
             ssh_exit_code=ssh_status.exit_code if ssh_status else None,
+            ssh_classification=(ssh_status.classification.value if ssh_status else None),
+            ssh_attempt=ssh_status.attempt if ssh_status else None,
+            vm_instance_id=vm_instance_id,
+            vm_previous_instance_id=previous_instance_id,
+            vm_identity_status=vm_identity_status,
             ssh_stderr=ssh_status.stderr if ssh_status else "",
             known_hosts=known_hosts,
             proxy=proxy,
@@ -154,7 +171,16 @@ class TunnelDiagnoser:
     def _cause(classification, info, ssh_status, proxy, current_vm_ip):
         if classification == "NONE":
             if ssh_status and not ssh_status.reachable:
-                return f"SSH probe failed: {ssh_status.stderr or ssh_status.exit_code}"
+                causes = {
+                    "HOST_KEY_CHANGED": "stale SSH host identity",
+                    "AUTHENTICATION_FAILED": "SSH authentication failed",
+                    "CONNECTION_REFUSED": "SSH connection refused; sshd may still be starting",
+                    "CONNECTION_TIMEOUT": "SSH connection timed out",
+                    "NETWORK_UNREACHABLE": "SSH network unreachable",
+                    "PROCESS_TIMEOUT": "SSH probe process timed out",
+                }
+                classification_name = ssh_status.classification.value
+                return f"SSH probe failed: {causes.get(classification_name, classification_name.lower())}"
             return "no persistent tunnel process"
         if classification == "FOREIGN_PROCESS":
             return "SOCKS port is occupied by a foreign process"

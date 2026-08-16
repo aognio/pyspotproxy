@@ -70,6 +70,11 @@ class Supervisor:
         self._reconciler.progress_callback = self._update_phase
         self._control_socket: socket.socket | None = None
         self._control_thread: threading.Thread | None = None
+        self._reprovision_requested = threading.Event()
+        self._reprovision_in_progress = False
+        self._reprovision_request_id: str | None = None
+        self._reprovision_completed_request_id: str | None = None
+        self._last_message = ""
 
     def run(self, console=None, startup_fd: int | None = None) -> int:
         """Run the supervisor loop.
@@ -119,9 +124,20 @@ class Supervisor:
                 self._iteration = iteration
                 self._update_phase("RECONCILING")
                 _logger.debug("Reconciliation pass #%d", iteration)
+                reprovision_started = False
 
                 try:
-                    result = self._reconciler.reconcile_full(enable_routing=True)
+                    if self._reprovision_requested.is_set():
+                        self._reprovision_requested.clear()
+                        reprovision_started = True
+                        self._reprovision_in_progress = True
+                        self._state = "CONVERGING"
+                        self._update_phase("REPROVISIONING")
+                        result = self._reconciler.reprovision_full()
+                        self._reprovision_in_progress = False
+                        self._reprovision_completed_request_id = self._reprovision_request_id
+                    else:
+                        result = self._reconciler.reconcile_full(enable_routing=True)
                     health = "HEALTHY" if result.success else "DEGRADED"
                     if self._last_health and self._last_health != health:
                         _logger.debug(
@@ -129,6 +145,7 @@ class Supervisor:
                         )
                     self._last_health = health
                     self._state = "OPERATIONAL" if result.success else "DEGRADED"
+                    self._last_message = result.message
                     self._update_phase("OPERATIONAL" if result.success else "DEGRADED")
                     _logger.debug(
                         "Reconciliation result changed=%s healthy=%s components=%s elapsed=%s",
@@ -150,6 +167,10 @@ class Supervisor:
                         else:
                             console.detail(f"[{iteration}] DEGRADED: {result.message}")
                 except ReconciliationError as e:
+                    self._reprovision_in_progress = False
+                    if reprovision_started and self._reprovision_request_id is not None:
+                        self._reprovision_completed_request_id = self._reprovision_request_id
+                    self._last_message = str(e)
                     log_exception(_logger, "Reconciliation failed", e)
                     self._notify_startup(
                         startup_fd, False, str(e), iteration=iteration
@@ -166,6 +187,10 @@ class Supervisor:
                     )
                     self._exit_code = 1
                 except Exception as e:
+                    self._reprovision_in_progress = False
+                    if reprovision_started and self._reprovision_request_id is not None:
+                        self._reprovision_completed_request_id = self._reprovision_request_id
+                    self._last_message = f"{type(e).__name__}: {e}"
                     log_exception(_logger, "Unexpected reconciliation failure", e)
                     self._notify_startup(
                         startup_fd,
@@ -315,7 +340,23 @@ class Supervisor:
                 return
             with connection:
                 try:
-                    connection.recv(64)
+                    command = connection.recv(128).decode(errors="replace").strip()
+                    if command == "reprovision":
+                        if self._reprovision_requested.is_set() or self._reprovision_in_progress:
+                            response = {
+                                "accepted": False,
+                                "reason": "reprovision already in progress",
+                                "request_id": self._reprovision_request_id,
+                            }
+                        else:
+                            self._reprovision_request_id = f"reprovision-{time.time_ns()}"
+                            self._reprovision_requested.set()
+                            response = {
+                                "accepted": True,
+                                "request_id": self._reprovision_request_id,
+                            }
+                        connection.sendall(json.dumps(response).encode())
+                        continue
                     state = {
                         "pid": os.getpid(),
                         "state": self._state,
@@ -328,6 +369,11 @@ class Supervisor:
                         "phase_entered_at": self._phase_entered,
                         "last_progress_at": self._last_progress_at,
                         "log_path": str(get_log_path()),
+                        "reprovision_requested": self._reprovision_requested.is_set(),
+                        "reprovision_in_progress": self._reprovision_in_progress,
+                        "request_id": self._reprovision_request_id,
+                        "reprovision_completed_request_id": self._reprovision_completed_request_id,
+                        "message": self._last_message,
                     }
                     connection.sendall(json.dumps(state).encode())
                 except OSError:

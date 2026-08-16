@@ -1,8 +1,15 @@
-from .models import SSHStatus
-from .provisioner import SSHProvisioner, SSHConnectionError, SSHTimeoutError
-from .hostkeys import HostKeyError, SSHHostKeyManager
+from .models import SSHProbeClassification, SSHStatus
+from .provisioner import SSHProvisioner, SSHConnectionError, SSHReadinessError, SSHTimeoutError
+from .hostkeys import (
+    HostKeyError,
+    HostKeyRepairDecision,
+    HostKeyRepairReason,
+    SSHHostKeyManager,
+    decide_host_key_repair,
+)
 
 __all__ = [
-    "SSHStatus", "SSHProvisioner", "SSHConnectionError", "SSHTimeoutError",
-    "HostKeyError", "SSHHostKeyManager",
+    "SSHProbeClassification", "SSHStatus", "SSHProvisioner", "SSHConnectionError", "SSHReadinessError", "SSHTimeoutError",
+    "HostKeyError", "HostKeyRepairDecision", "HostKeyRepairReason",
+    "SSHHostKeyManager", "decide_host_key_repair",
 ]

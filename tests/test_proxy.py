@@ -42,7 +42,7 @@ class TestIsValidIPv4:
         assert _is_valid_ipv4("127.0.0.1") is True
         assert _is_valid_ipv4("192.168.1.1") is True
         assert _is_valid_ipv4("8.8.8.8") is True
-        assert _is_valid_ipv4("34.63.59.215") is True
+        assert _is_valid_ipv4("192.0.2.1") is True
 
     def test_invalid_ipv4_out_of_range(self) -> None:
         """Should return False for out-of-range values."""

@@ -8,11 +8,12 @@ from invoke.exceptions import UnexpectedExit
 
 from ..config import SSHConfig
 from ..diagnostics import format_command, truncate_output
-from .hostkeys import SSHHostKeyManager
-from .models import SSHStatus
+from .hostkeys import SSHHostKeyManager, decide_host_key_repair
+from .models import SSHProbeClassification, SSHStatus
 
 
 _logger = logging.getLogger(__name__)
+SSH_EXPECTED_READY_SECONDS = 30
 
 
 class SSHConnectionError(Exception):
@@ -23,31 +24,59 @@ class SSHTimeoutError(Exception):
     pass
 
 
+class SSHReadinessError(Exception):
+    pass
+
+
+def classify_ssh_failure(
+    stderr: str,
+    *,
+    exit_code: int | None = None,
+    process_timed_out: bool = False,
+) -> SSHProbeClassification:
+    text = stderr.lower()
+    if process_timed_out:
+        return SSHProbeClassification.PROCESS_TIMEOUT
+    if "remote host identification has changed" in text or "host key verification failed" in text:
+        return SSHProbeClassification.HOST_KEY_CHANGED
+    if "permission denied" in text and ("publickey" in text or "authentication" in text):
+        return SSHProbeClassification.AUTHENTICATION_FAILED
+    if "connection refused" in text:
+        return SSHProbeClassification.CONNECTION_REFUSED
+    if "connection timed out" in text or "operation timed out" in text:
+        return SSHProbeClassification.CONNECTION_TIMEOUT
+    if "no route to host" in text or "network is unreachable" in text:
+        return SSHProbeClassification.NETWORK_UNREACHABLE
+    if (
+        "can't be established" in text
+        or "no matching host key type" in text
+        or "host key is known" in text
+    ):
+        return SSHProbeClassification.HOST_KEY_UNKNOWN
+    return SSHProbeClassification.SSH_ERROR
+
+
 class SSHProvisioner:
     def __init__(self, config: SSHConfig) -> None:
         self._config = config
         self._host_keys = SSHHostKeyManager(config)
 
+    @property
+    def host_keys(self) -> SSHHostKeyManager:
+        return self._host_keys
+
     def connection(self, host: str) -> Connection:
-        _logger.debug(
-            "Preparing SSH connection user=%s host=%s port=%s key=%s",
-            self._config.username,
-            host,
-            self._config.port,
-            self._config.private_key,
-        )
         return Connection(
             host=host,
             user=self._config.username,
             port=self._config.port,
-            connect_kwargs={
-                "key_filename": str(self._config.private_key),
-            },
+            connect_kwargs={"key_filename": str(self._config.private_key)},
         )
 
-    def test(self, host: str) -> SSHStatus:
-        _logger.debug("Checking SSH connectivity to %s@%s", self._config.username, host)
-        command = self._host_keys.connection_command(host, "echo pyspotproxy-ready")
+    def test(self, host: str, *, read_only: bool = False) -> SSHStatus:
+        command = self._host_keys.connection_command(
+            host, "printf 'pyspotproxy-ready\\n'", read_only=read_only
+        )
         _logger.debug("Executing: %s", format_command(command))
         started = monotonic()
         try:
@@ -59,26 +88,39 @@ class SSHProvisioner:
                 timeout=self._config.probe_timeout,
             )
             elapsed = monotonic() - started
+            stdout = result.stdout or ""
+            stderr = result.stderr or ""
+            ready = result.returncode == 0 and stdout.strip() == "pyspotproxy-ready"
+            classification = (
+                SSHProbeClassification.READY
+                if ready
+                else classify_ssh_failure(stderr, exit_code=result.returncode)
+            )
             _logger.debug(
-                "SSH connectivity exit_code=%s elapsed=%.3fs stdout=%s stderr=%s",
-                result.returncode,
-                elapsed,
-                truncate_output(result.stdout),
-                truncate_output(result.stderr),
+                "SSH probe exit_code=%s elapsed=%.3fs classification=%s stdout=%s stderr=%s",
+                result.returncode, elapsed, classification,
+                truncate_output(stdout), truncate_output(stderr),
             )
             return SSHStatus(
-                reachable=result.returncode == 0,
+                reachable=ready,
                 exit_code=result.returncode,
-                stdout=truncate_output(result.stdout),
-                stderr=truncate_output(result.stderr),
+                stdout=truncate_output(stdout),
+                stderr=truncate_output(stderr),
                 elapsed=elapsed,
+                classification=classification,
+                ready=ready,
+                host=host,
             )
         except subprocess.TimeoutExpired as exc:
-            _logger.debug("SSH connectivity timed out: %s", exc)
+            elapsed = monotonic() - started
+            _logger.debug("SSH probe process timeout elapsed=%.3fs", elapsed)
             return SSHStatus(
                 reachable=False,
                 stderr=str(exc),
-                elapsed=monotonic() - started,
+                elapsed=elapsed,
+                classification=SSHProbeClassification.PROCESS_TIMEOUT,
+                ready=False,
+                host=host,
             )
 
     def prepare_for_vm(
@@ -89,79 +131,95 @@ class SSHProvisioner:
         previous_identity: str | None,
         current_identity: str | None,
     ) -> None:
-        """Remove known_hosts state only after a confirmed VM replacement."""
         _logger.debug(
-            "SSH VM identity previous=%s current=%s replacement=%s",
-            previous_identity or "<none>", current_identity or "<none>", replacement,
+            "VM identity status=%s instance_id=%s assigned_ip=%s",
+            "NEW" if replacement else "UNCHANGED",
+            current_identity or "<none>", host,
         )
+        identity_status = "UNCHANGED"
         if replacement:
-            self._host_keys.remove_stale_entry(
-                host,
-                reason=f"VM identity changed from {previous_identity} to {current_identity}",
+            identity_status = (
+                "REPLACED"
+                if previous_identity and current_identity and previous_identity != current_identity
+                else "NEW"
             )
+        decision = decide_host_key_repair(
+            host,
+            vm_identity_classification=identity_status,
+            current_instance_id=current_identity,
+            previous_instance_id=previous_identity,
+        )
+        if decision.required:
+            _logger.debug("New VM may reuse an existing cloud IP; reconciling known_hosts")
+            self._host_keys.repair(decision)
         else:
             _logger.debug("VM identity unchanged; preserving existing known_hosts entry")
 
-    def wait_until_ready(self, host: str) -> None:
+    def wait_until_ready(self, host: str) -> SSHStatus:
         timeout = self._config.ready_timeout
         retry_interval = self._config.retry_interval
         started = monotonic()
         elapsed = 0.0
         attempt = 0
+        last_status: SSHStatus | None = None
         _logger.debug(
-            "Waiting up to %ss for SSH readiness host=%s retry_interval=%ss",
-            timeout,
-            host,
-            retry_interval,
+            "SSH readiness started host=%s expected=%ss maximum=%ss retry_interval=%ss",
+            host, min(timeout, SSH_EXPECTED_READY_SECONDS), timeout, retry_interval,
         )
 
         while elapsed < timeout:
             attempt += 1
-            attempt_started = monotonic()
-            status = self.test(host)
-            if status.reachable:
-                _logger.debug(
-                    "SSH readiness attempt=%s result=ready probe_elapsed=%.2fs total_elapsed=%.2fs",
-                    attempt, status.elapsed or (monotonic() - attempt_started), monotonic() - started,
-                )
-                return
-            stderr = (status.stderr or "").lower()
-            if "refused" in stderr:
-                result = "refused"
-            elif "timed out" in stderr or "timeout" in stderr:
-                result = "timeout"
-            elif "host key" in stderr or "known_hosts" in stderr:
-                result = "host-key"
-            elif "permission denied" in stderr or "authentication" in stderr:
-                result = "authentication"
-            else:
-                result = "other"
-            elapsed = monotonic() - started
-            _logger.debug(
-                "SSH readiness attempt=%s result=%s probe_elapsed=%.2fs total_elapsed=%.2fs stderr=%s",
-                attempt, result, status.elapsed or 0.0, elapsed, status.stderr or "<empty>",
+            probe = self.test(host)
+            status = SSHStatus(
+                reachable=probe.reachable,
+                exit_code=probe.exit_code,
+                stdout=probe.stdout,
+                stderr=probe.stderr,
+                elapsed=probe.elapsed,
+                classification=probe.classification,
+                ready=probe.ready,
+                host=host,
+                attempt=attempt,
             )
+            last_status = status
+            _logger.debug(
+                "SSH readiness attempt=%s classification=%s exit_code=%s elapsed=%.2fs",
+                attempt, status.classification, status.exit_code, status.elapsed or 0.0,
+            )
+            if status.ready:
+                _logger.debug("SSH ready attempts=%s elapsed=%.2fs", attempt, monotonic() - started)
+                return status
+            if status.classification == SSHProbeClassification.AUTHENTICATION_FAILED:
+                raise SSHReadinessError(
+                    f"SSH authentication failed on {host}: {status.stderr.strip()}"
+                )
+            if status.classification == SSHProbeClassification.HOST_KEY_CHANGED:
+                raise SSHReadinessError(
+                    f"SSH host identity unexpectedly changed on {host}; refusing automatic host-key replacement"
+                )
+            elapsed = monotonic() - started
             if elapsed >= timeout:
                 break
+            _logger.debug("Retrying SSH readiness in %ss", retry_interval)
             time.sleep(min(retry_interval, timeout - elapsed))
 
+        classification = last_status.classification.value if last_status else "NO_PROBE"
+        detail = f"; {last_status.stderr.strip()}" if last_status and last_status.stderr else ""
         raise SSHTimeoutError(
-            f"SSH not ready on {host} after {timeout} seconds"
+            f"SSH did not become ready on {host} after {timeout} seconds; "
+            f"attempts={attempt} last_result={classification}{detail}"
         )
 
     def provision(self, host: str) -> None:
         conn = self.connection(host)
-
-        commands = [
+        for command in (
             "sudo apt-get update",
             "sudo apt-get install -y openssh-server",
             "sudo systemctl enable --now ssh",
-        ]
-
-        for cmd in commands:
+        ):
             try:
-                conn.run(cmd, hide=True)
-            except UnexpectedExit as e:
+                conn.run(command, hide=True)
+            except UnexpectedExit as exc:
                 raise SSHConnectionError(
-                    f"Provisioning command failed: {cmd}"
-                ) from e
+                    f"Provisioning command failed: {command}"
+                ) from exc

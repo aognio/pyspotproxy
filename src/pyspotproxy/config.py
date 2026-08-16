@@ -33,7 +33,7 @@ class SSHConfig:
     private_key: Path
     public_key: Path
     port: int = 22
-    ready_timeout: int = 60
+    ready_timeout: int = 150
     retry_interval: int = 2
     probe_timeout: int = 3
 
@@ -127,7 +127,7 @@ class Config:
             private_key=Path(ssh_data["private_key"]).expanduser(),
             public_key=Path(ssh_data["public_key"]).expanduser(),
             port=ssh_data.get("port", 22),
-            ready_timeout=ssh_data.get("ready_timeout", 60),
+            ready_timeout=ssh_data.get("ready_timeout", 150),
             retry_interval=ssh_data.get("retry_interval", 2),
             probe_timeout=ssh_data.get("probe_timeout", 3),
         )

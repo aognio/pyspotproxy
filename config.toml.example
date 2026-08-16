@@ -1,13 +1,13 @@
 [cloud.gcp]
 project = "your-gcp-project-id"
-zone = "us-central1-a"
-region = "us-central1"
+zone = "your-gcp-zone"
+region = "your-gcp-region"
 
 [cloud.gcp.instance]
 name = "spotproxy-vm"
 machine_type = "e2-micro"
-image_project = "ubuntu-os-cloud"
-image_family = "ubuntu-2404-lts-amd64"
+image_project = "your-image-project"
+image_family = "your-image-family"
 disk_size_gb = 10
 disk_type = "pd-standard"
 spot = true
@@ -17,7 +17,7 @@ username = "your-username"
 private_key = "~/.ssh/your_private_key"
 public_key = "~/.ssh/your_private_key.pub"
 port = 22
-ready_timeout = 60
+ready_timeout = 150
 retry_interval = 2
 probe_timeout = 3
 

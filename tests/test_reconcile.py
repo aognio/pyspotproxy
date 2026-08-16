@@ -58,7 +58,7 @@ def mock_config() -> Config:
     config.monitoring = SimpleNamespace(interval=5)
     config.cloud.gcp.instance.name = "test-instance"
     config.cloud.gcp.project = "test-project"
-    config.cloud.gcp.zone = "us-central1-a"
+    config.cloud.gcp.zone = "test-zone"
     return config
 
 

@@ -241,3 +241,13 @@ class GCPCompute:
             return False
 
         return self.delete_instance(instance)
+
+    def start_instance(self, instance: Instance) -> None:
+        """Start a stopped instance and wait for the provider operation."""
+        _logger.debug("Starting GCP instance %s", instance.name)
+        operation = self._instances.start(
+            project=self.config.project,
+            zone=self.config.zone,
+            instance=instance.name,
+        )
+        operation.result()

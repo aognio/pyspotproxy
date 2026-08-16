@@ -48,6 +48,10 @@ class ProxyPathError(ReconciliationError):
     pass
 
 
+REPROVISION_DELETE_WAIT_SECONDS = 120
+REPROVISION_DELETE_POLL_SECONDS = 1
+
+
 @dataclass
 class ReconciliationResult:
     """Result of a reconciliation step."""
@@ -281,29 +285,38 @@ class Reconciler:
             current_identity = None
         elif not isinstance(current_identity, str):
             current_identity = str(current_identity)
-        replacement = bool(
+        replacement = provisioned or bool(
             previous_identity and current_identity and previous_identity != current_identity
-        ) or (provisioned and previous_identity is not None)
+        )
         _logger.debug(
             "VM identity current=%s previous=%s replacement=%s public_ip=%s",
             current_identity or "<unavailable>", previous_identity or "<none>",
             replacement, health.public_ip,
         )
         self._progress("PREPARING_SSH")
-        self._ssh_provisioner.prepare_for_vm(
-            health.public_ip,
-            replacement=replacement,
-            previous_identity=previous_identity,
-            current_identity=current_identity,
-        )
+        try:
+            self._ssh_provisioner.prepare_for_vm(
+                health.public_ip,
+                replacement=replacement,
+                previous_identity=previous_identity,
+                current_identity=current_identity,
+            )
+        except Exception as exc:
+            raise ReconciliationError(f"known_hosts reconciliation failed: {exc}") from exc
 
-        ssh_status = self._ssh_provisioner.test(health.public_ip)
-        if not ssh_status.reachable:
-            self._progress("WAITING_FOR_SSH")
-            _logger.info("Waiting for SSH to become reachable...")
-            self._ssh_provisioner.wait_until_ready(health.public_ip)
-        else:
-            _logger.debug("SSH reachable; no wait required")
+        try:
+            ssh_status = self._ssh_provisioner.test(health.public_ip)
+            ssh_ready = getattr(ssh_status, "ready", None)
+            if ssh_ready is None:
+                ssh_ready = ssh_status.reachable
+            if not ssh_ready:
+                self._progress("WAITING_FOR_SSH")
+                _logger.info("Waiting for SSH readiness...")
+                self._ssh_provisioner.wait_until_ready(health.public_ip)
+            else:
+                _logger.debug("SSH ready; no wait required")
+        except Exception as exc:
+            raise ReconciliationError(f"SSH readiness failed: {exc}") from exc
 
         if current_identity:
             save_vm_identity(current_identity, health.public_ip)
@@ -561,6 +574,145 @@ class Reconciler:
             components["vm"], components["tunnel"], components["redsocks"], components["routing"], elapsed,
         )
         return result
+
+    def reprovision_full(self) -> ReconciliationResult:
+        """Replace the managed VM and converge the complete proxy path.
+
+        This deliberately does not reuse the normal VM reconciliation decision:
+        an operator request always destroys an existing managed instance.
+        Routing remains disabled until the new proxy path has been verified.
+        """
+        started = time.monotonic()
+        name = self._config.cloud.gcp.instance.name
+        previous_instance = None
+        tracked_identity = load_vm_identity() or {}
+        previous_identity = tracked_identity.get("instance_id")
+
+        self._progress("REPROVISIONING")
+        _logger.info("REPROVISION_REQUESTED instance=%s", name)
+
+        try:
+            self._progress("SUSPENDING_ROUTING")
+            self.reconcile_routing(enable_routing=False)
+            _logger.info("ROUTING_SUSPENDED instance=%s", name)
+        except Exception as exc:
+            raise ReconciliationError(f"failed to disable routing: {exc}") from exc
+
+        try:
+            previous_instance = self._compute.get_instance(name)
+            if previous_instance is not None:
+                previous_identity = previous_identity or previous_instance.instance_id
+            previous_public_ip = (
+                previous_instance.public_ip
+                if previous_instance is not None
+                else tracked_identity.get("public_ip")
+            )
+            _logger.debug(
+                "Previous VM identity=%s public_ip=%s",
+                previous_identity or "<none>", previous_public_ip or "<none>",
+            )
+            self._progress("STOPPING_TUNNEL")
+            tunnel_info = self._managed_tunnel.status()
+            if tunnel_info.running:
+                if not tunnel_info.owned_by_spotproxy:
+                    raise ReconciliationError(
+                        "failed to terminate managed tunnel: tunnel port is owned by a foreign process"
+                    )
+                self._managed_tunnel.stop()
+            _logger.info("TUNNEL_STOPPED pid=%s", tunnel_info.pid or "<none>")
+        except ReconciliationError:
+            raise
+        except Exception as exc:
+            raise ReconciliationError(f"failed to terminate managed tunnel: {exc}") from exc
+
+        try:
+            self._progress("DELETING_VM")
+            if previous_instance is not None:
+                _logger.info("VM_DELETE_STARTED instance=%s", name)
+                self._compute.delete_instance(previous_instance)
+                deadline = time.monotonic() + REPROVISION_DELETE_WAIT_SECONDS
+                while time.monotonic() < deadline:
+                    if self._compute.get_instance(name) is None:
+                        break
+                    time.sleep(REPROVISION_DELETE_POLL_SECONDS)
+                else:
+                    raise ReconciliationError("old VM deletion was not confirmed")
+                _logger.info("VM_DELETED instance=%s", name)
+            else:
+                _logger.info("VM_DELETE_SKIPPED instance=%s absent", name)
+        except ReconciliationError:
+            raise
+        except Exception as exc:
+            raise ReconciliationError(f"failed to delete old VM: {exc}") from exc
+
+        try:
+            self._progress("PROVISIONING_VM")
+            _logger.info("VM_CREATE_STARTED instance=%s", name)
+            public_key = self._config.ssh.public_key.read_text().strip()
+            new_instance = self._compute.create_instance(
+                ssh_username=self._config.ssh.username,
+                ssh_public_key=public_key,
+            )
+            new_health = self._compute.health(new_instance)
+            if not new_health.running:
+                self._progress("WAITING_FOR_VM")
+                self._compute.start_instance(new_instance)
+                new_health = self._compute.health_by_instance_name(name)
+            if not new_health.running:
+                raise ReconciliationError("replacement VM never became RUNNING")
+            if not new_health.public_ip:
+                raise ReconciliationError("replacement VM has no public IP")
+            new_identity = new_instance.instance_id
+            identity_changed = True
+            _logger.info(
+                "VM_CREATED instance_id=%s public_ip=%s", new_identity or "<none>", new_health.public_ip
+            )
+            if identity_changed:
+                _logger.info("VM_IDENTITY_CHANGED old=%s new=%s", previous_identity, new_identity)
+            self._progress("PREPARING_SSH")
+            self._ssh_provisioner.prepare_for_vm(
+                new_health.public_ip,
+                replacement=identity_changed,
+                previous_identity=previous_identity,
+                current_identity=new_identity,
+            )
+            self._progress("WAITING_FOR_SSH")
+            if not self._ssh_provisioner.test(new_health.public_ip).ready:
+                self._ssh_provisioner.wait_until_ready(new_health.public_ip)
+            _logger.info("SSH_READY public_ip=%s", new_health.public_ip)
+            if new_identity:
+                save_vm_identity(str(new_identity), new_health.public_ip)
+        except ReconciliationError:
+            raise
+        except Exception as exc:
+            raise ReconciliationError(f"failed to provision replacement: {exc}") from exc
+
+        try:
+            self.reconcile_tunnel()
+        except Exception as exc:
+            raise ReconciliationError(f"tunnel establishment failure: {exc}") from exc
+        try:
+            self.reconcile_proxy()
+        except Exception as exc:
+            raise ReconciliationError(f"proxy verification failure: {exc}") from exc
+        try:
+            self.reconcile_redsocks()
+        except Exception as exc:
+            raise ReconciliationError(f"redsocks health failure: {exc}") from exc
+        try:
+            self.reconcile_routing(enable_routing=True)
+        except Exception as exc:
+            raise ReconciliationError(f"routing restoration failure: {exc}") from exc
+
+        elapsed = time.monotonic() - started
+        _logger.info("REPROVISION_COMPLETED instance=%s elapsed=%.2fs", name, elapsed)
+        return ReconciliationResult(
+            success=True,
+            message=f"SpotProxy reprovisioned in {elapsed:.1f}s",
+            changed=1,
+            components={"vm": "replaced", "tunnel": "connected", "proxy": "verified", "routing": "restored"},
+            elapsed=elapsed,
+        )
 
     def _progress(self, phase: str) -> None:
         callback = getattr(self, "progress_callback", None)

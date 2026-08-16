@@ -27,6 +27,7 @@ from .models import (
 )
 from ..config import RedsocksConfig, TunnelConfig
 from ..routing.redsocks import RedsocksManager
+from ..ssh.hostkeys import decide_host_key_repair
 
 
 @dataclass(frozen=True)
@@ -42,12 +43,17 @@ class CheckContext:
     routing_ports: tuple[int, ...]
     redsocks_config_path: str = "/etc/redsocks.conf"
     vm_public_ip: str | None = None
+    vm_name: str | None = None
+    vm_instance_id: str | None = None
+    vm_previous_instance_id: str | None = None
+    vm_identity_status: str = "UNKNOWN"
     ssh_username: str = "root"
     ssh_port: int = 22
     supervisor_running: bool = False
     routing_active: bool = False
     proxy_check_url: str = "https://ifconfig.me/ip"
     proxy_check_timeout: int = 10
+    verbose: bool = False
 
 
 class Check:
@@ -874,14 +880,41 @@ class ManagedTunnelHealthCheck(Check):
                 ssh_config,
                 tunnel_config,
                 ProxyConfig(ctx.proxy_check_url, ctx.proxy_check_timeout),
-            ).diagnose(ctx.vm_public_ip)
+            ).diagnose(
+                ctx.vm_public_ip,
+                vm_instance_id=ctx.vm_instance_id,
+                previous_instance_id=ctx.vm_previous_instance_id,
+                vm_identity_status=ctx.vm_identity_status,
+            )
+            repair_decision = decide_host_key_repair(
+                ctx.vm_public_ip or "",
+                vm_identity_classification=diagnosis.vm_identity_status,
+                current_instance_id=diagnosis.vm_instance_id,
+                previous_instance_id=diagnosis.vm_previous_instance_id,
+                ssh_classification=diagnosis.ssh_classification,
+            )
             info = diagnosis.info
             details = [f"Classification  {diagnosis.classification}"]
             if diagnosis.known_hosts != "not checked":
                 details.append(f"known_hosts    {diagnosis.known_hosts}")
             if diagnosis.ssh_reachable is not None:
                 details.append(f"SSH            {'reachable' if diagnosis.ssh_reachable else 'unreachable'}")
-            if diagnosis.ssh_stderr:
+            if diagnosis.ssh_classification:
+                details.append(f"SSH class      {diagnosis.ssh_classification}")
+            if ctx.vm_name:
+                details.append(f"VM             {ctx.vm_name}")
+            if diagnosis.vm_instance_id:
+                details.append(f"Instance ID    {diagnosis.vm_instance_id}")
+            if diagnosis.vm_identity_status != "UNKNOWN":
+                details.append(f"VM identity    {diagnosis.vm_identity_status}")
+            if diagnosis.ssh_classification == "HOST_KEY_CHANGED":
+                repair = (
+                    "safe to refresh host identity"
+                    if diagnosis.vm_identity_status in {"NEW", "REPLACED"}
+                    else "automatic replacement refused"
+                )
+                details.append(f"Repair         {repair}")
+            if diagnosis.ssh_stderr and ctx.verbose:
                 details.append(f"SSH stderr     {diagnosis.ssh_stderr}")
             if diagnosis.proxy:
                 details.append(f"Proxy          {'verified' if diagnosis.proxy.reachable else 'failed'}")
@@ -898,6 +931,7 @@ class ManagedTunnelHealthCheck(Check):
                         status=DoctorCheckStatus.ERROR,
                         message="Stale persistent tunnel",
                         fixable=ctx.supervisor_running,
+                        repair_decision=repair_decision,
                         details=tuple(details),
                     )
                 if diagnosis.proxy and not diagnosis.proxy.reachable:
@@ -907,6 +941,7 @@ class ManagedTunnelHealthCheck(Check):
                         status=DoctorCheckStatus.ERROR,
                         message="Persistent tunnel SOCKS path failed",
                         fixable=ctx.supervisor_running,
+                        repair_decision=repair_decision,
                         details=tuple(details),
                     )
                 if info.owned_by_spotproxy or diagnosis.classification == "ADOPTABLE_MATCHING_TUNNEL":
@@ -921,6 +956,7 @@ class ManagedTunnelHealthCheck(Check):
                         status=DoctorCheckStatus.OK,
                         message=msg,
                         fixable=False,
+                        repair_decision=repair_decision,
                         details=tuple(details),
                     )
                 else:
@@ -930,15 +966,23 @@ class ManagedTunnelHealthCheck(Check):
                         status=DoctorCheckStatus.ERROR,
                         message=f"Port occupied by unknown process (PID {info.pid}), not managed by spotproxy",
                         fixable=False,
+                        repair_decision=repair_decision,
                         details=tuple(details),
                     )
             status = (
                 DoctorCheckStatus.ERROR
-                if ctx.supervisor_running or ctx.routing_active
+                if ctx.supervisor_running
+                or ctx.routing_active
+                or (ctx.vm_public_ip and diagnosis.ssh_reachable is False)
                 else DoctorCheckStatus.INFO
             )
+            upstream_cause = diagnosis.cause and diagnosis.cause != "no persistent tunnel process"
             message = (
-                "Persistent tunnel unavailable (not running)"
+                f"Persistent tunnel unavailable ({diagnosis.cause})"
+                if upstream_cause
+                else "Persistent tunnel unavailable (no persistent tunnel process)"
+                if ctx.vm_public_ip and diagnosis.ssh_reachable
+                else "Persistent tunnel unavailable (not running)"
                 if status == DoctorCheckStatus.ERROR
                 else "stopped (no supervisor or active routing)"
             )
@@ -949,8 +993,13 @@ class ManagedTunnelHealthCheck(Check):
                 category=self.category,
                 status=status,
                 message=message,
-                fixable=ctx.supervisor_running,
+                fixable=ctx.supervisor_running
+                or (
+                    diagnosis.ssh_classification == "HOST_KEY_CHANGED"
+                    and diagnosis.vm_identity_status in {"NEW", "REPLACED"}
+                ),
                 details=tuple(details),
+                repair_decision=repair_decision,
             )
 
         except ImportError:

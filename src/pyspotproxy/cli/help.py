@@ -43,6 +43,7 @@ class HelpFormatter:
         self._console.print()
         self._console.print("[secondary]Commands[/secondary]")
         self._console.print("  [run]provision[/run]           [secondary]Create and configure the Spot VM[/secondary]")
+        self._console.print("  [run]reprovision[/run]         [secondary]Replace the Spot VM and restore operational service[/secondary]")
         self._console.print("  [run]vm-status[/run]          [secondary]Show Spot VM status (low-level)[/secondary]")
         self._console.print("  [run]start[/run]             [secondary]Start and maintain SpotProxy[/secondary]")
         self._console.print("  [run]stop[/run]              [secondary]Stop and destroy SpotProxy[/secondary]")
@@ -85,10 +86,10 @@ class HelpFormatter:
         self._console.print()
         self._console.print("[secondary]Examples[/secondary]")
         self._console.print("  [secondary]pyspotproxy route enable[/secondary]")
-        self._console.print("  [secondary]pyspotproxy route add gnx1[/secondary]")
-        self._console.print("  [secondary]pyspotproxy route add gnx1 gnx2[/secondary]")
-        self._console.print("  [secondary]pyspotproxy route add gnx1 --ephemeral[/secondary]")
-        self._console.print("  [secondary]pyspotproxy route remove gnx1[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add user1[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add user1 user2[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add user1 --ephemeral[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route remove user1[/secondary]")
         self._console.print("  [secondary]pyspotproxy route disable[/secondary]")
         self._console.print()
 
@@ -160,9 +161,9 @@ class HelpFormatter:
         self._console.print("  • Fails if routing is not active")
         self._console.print()
         self._console.print("[secondary]Examples[/secondary]")
-        self._console.print("  [secondary]pyspotproxy route add gnx1[/secondary]")
-        self._console.print("  [secondary]pyspotproxy route add gnx1 gnx2[/secondary]")
-        self._console.print("  [secondary]pyspotproxy route add gnx1 --ephemeral[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add user1[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add user1 user2[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route add user1 --ephemeral[/secondary]")
         self._console.print()
 
     def print_route_remove_help(self) -> None:
@@ -179,8 +180,8 @@ class HelpFormatter:
         self._console.print("  [run]--ephemeral[/run]         [secondary]Do not modify config[/secondary]")
         self._console.print()
         self._console.print("[secondary]Examples[/secondary]")
-        self._console.print("  [secondary]pyspotproxy route remove gnx1[/secondary]")
-        self._console.print("  [secondary]pyspotproxy route remove gnx1 --ephemeral[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route remove user1[/secondary]")
+        self._console.print("  [secondary]pyspotproxy route remove user1 --ephemeral[/secondary]")
         self._console.print()
 
     def print_doctor_help(self) -> None:
@@ -350,6 +351,22 @@ class HelpFormatter:
         self._console.print("  [secondary]pyspotproxy start --foreground[/secondary]")
         self._console.print()
 
+    def print_reprovision_help(self) -> None:
+        self._console.print()
+        self._console.print("[bold]pyspotproxy reprovision[/bold]")
+        self._console.print()
+        self._console.print("  Discard the current managed Spot VM and converge to a fresh operational proxy.")
+        self._console.print()
+        self._console.print("[secondary]Usage[/secondary]")
+        self._console.print("  pyspotproxy reprovision")
+        self._console.print()
+        self._console.print("  Routing is disabled before replacement and restored only after SSH, the SOCKS tunnel,")
+        self._console.print("  proxy exit IP, redsocks, and nftables are healthy. If no VM exists, a new one is provisioned.")
+        self._console.print()
+        self._console.print("[secondary]Warning[/secondary]")
+        self._console.print("  This is an intentional destructive infrastructure operation.")
+        self._console.print()
+
     def print_stop_help(self) -> None:
         """Print help for stop subcommand."""
         self._console.print()
@@ -409,6 +426,7 @@ HELP_REGISTRY: dict[tuple[str, ...], callable] = {
     ("tunnel", "stop"): HelpFormatter().print_tunnel_stop_help,
     ("tunnel", "restart"): HelpFormatter().print_tunnel_restart_help,
     ("start",): HelpFormatter().print_start_help,
+    ("reprovision",): HelpFormatter().print_reprovision_help,
     ("stop",): HelpFormatter().print_stop_help,
     ("status",): HelpFormatter().print_status_help,
 }

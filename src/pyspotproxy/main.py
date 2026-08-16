@@ -31,8 +31,9 @@ from .proxy import ProxyChecker
 from .reconcile import ReconciliationError, Reconciler
 from .routing import NftablesRouter, RedsocksManager, RoutingStatus, UserStatus
 from .runtime import OperationalState, SystemState
-from .runtime import get_runtime_paths
-from .ssh import SSHProvisioner
+from .runtime import get_runtime_paths, load_vm_identity, save_vm_identity
+from .ssh import HostKeyError, SSHConnectionError, SSHProvisioner, SSHReadinessError, SSHTimeoutError
+from .ssh.hostkeys import HostKeyRepairDecision
 from .supervisor import (
     Supervisor,
     ensure_single_supervisor,
@@ -64,6 +65,18 @@ def _control_status() -> dict[str, object] | None:
         return None
 
 
+def _control_request(command: str) -> dict[str, object] | None:
+    path = get_runtime_paths().control_socket
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+            control.settimeout(2)
+            control.connect(str(path))
+            control.sendall((command + "\n").encode())
+            return json.loads(control.recv(8192).decode())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
 def _process_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -85,6 +98,7 @@ def _wait_for_operational_readiness(
     pid: int,
     *,
     verbose: bool,
+    request_id: str | None = None,
 ) -> tuple[str, dict[str, object] | None]:
     """Wait for operational state without confusing patience with health."""
     started = time.monotonic()
@@ -106,11 +120,15 @@ def _wait_for_operational_readiness(
                     f"{_format_startup_state(state)}"
                 )
                 last_phase = phase
-            if state.get("state") == "OPERATIONAL" or state.get("operational") is True:
+            request_complete = (
+                request_id is None
+                or state.get("reprovision_completed_request_id") == request_id
+            )
+            if request_complete and (state.get("state") == "OPERATIONAL" or state.get("operational") is True):
                 return "OPERATIONAL", state
-            if state.get("state") == "FAILED":
+            if request_complete and state.get("state") == "FAILED":
                 return "FAILED", state
-            if state.get("state") == "DEGRADED":
+            if request_complete and state.get("state") == "DEGRADED":
                 return "DEGRADED", state
 
         if elapsed >= STARTUP_EXPECTED_SECONDS and not concern_reported:
@@ -438,13 +456,27 @@ def tunnel_status(compute: GCPCompute, config: Config, console: CLIConsole) -> N
 def tunnel_check(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
     """Deeply diagnose the existing tunnel without starting a new one."""
     current_ip = _get_vm_public_ip(compute, config)
+    current_instance = compute.get_instance(config.cloud.gcp.instance.name)
+    tracked_identity = load_vm_identity() or {}
+    current_identity = current_instance.instance_id if current_instance else None
+    if current_identity and tracked_identity.get("instance_id") == current_identity:
+        identity_status = "UNCHANGED"
+    elif current_identity:
+        identity_status = "REPLACED" if tracked_identity.get("instance_id") else "NEW"
+    else:
+        identity_status = "UNKNOWN"
     from .tunnel.diagnostics import TunnelDiagnoser
 
     diagnosis = TunnelDiagnoser(
         config.ssh,
         config.tunnel,
         config.proxy,
-    ).diagnose(current_ip)
+    ).diagnose(
+        current_ip,
+        vm_instance_id=current_identity,
+        previous_instance_id=tracked_identity.get("instance_id"),
+        vm_identity_status=identity_status,
+    )
     if diagnosis.classification in {"PYSPOTPROXY_TUNNEL", "ADOPTABLE_MATCHING_TUNNEL"} and (
         diagnosis.proxy is None or diagnosis.proxy.reachable
     ):
@@ -458,6 +490,10 @@ def tunnel_check(compute: GCPCompute, config: Config, console: CLIConsole) -> No
     console.kv("Bind", f"{config.tunnel.bind_host}:{config.tunnel.bind_port}")
     console.kv("Known hosts", diagnosis.known_hosts)
     console.kv("SSH", "reachable" if diagnosis.ssh_reachable else "unreachable" if diagnosis.ssh_reachable is False else "not checked")
+    if diagnosis.ssh_classification:
+        console.kv("SSH classification", diagnosis.ssh_classification)
+    if diagnosis.vm_identity_status != "UNKNOWN":
+        console.kv("VM identity", diagnosis.vm_identity_status)
     if diagnosis.info.pid:
         console.kv("PID", str(diagnosis.info.pid))
     if diagnosis.info.target_ip:
@@ -567,36 +603,86 @@ def tunnel_restart(compute: GCPCompute, config: Config, console: CLIConsole) -> 
 
 def provision(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
     name = config.cloud.gcp.instance.name
-
-    instance = compute.get_instance(name)
-
-    if not instance:
-        public_key = config.ssh.public_key.read_text().strip()
-        with console.status(f"Creating Spot VM '{name}'..."):
-            instance = compute.create_instance(
-                ssh_username=config.ssh.username,
-                ssh_public_key=public_key,
-            )
-
-    health = compute.health(instance)
-
-    if not health.public_ip:
-        console.error(f"VM '{name}' has no public IP")
+    reconciler = Reconciler(config, verbose=getattr(console, "_verbose", False))
+    try:
+        with console.status(f"Preparing Spot VM '{name}'..."):
+            reconciler.reconcile_vm()
+        instance = compute.get_instance(name)
+        health = compute.health(instance)
+        if not health.public_ip:
+            raise ReconciliationError(f"VM '{name}' has no public IP")
+        console.success("Spot VM ready")
+        ssh_provisioner = reconciler._ssh_provisioner
+        with console.status("Provisioning remote server..."):
+            ssh_provisioner.provision(health.public_ip)
+        console.success("SpotProxy server ready")
+        console.print()
+        console.kv("Public IP", health.public_ip)
+    except (ReconciliationError, HostKeyError, SSHTimeoutError, SSHReadinessError, SSHConnectionError) as exc:
+        console.error(f"SSH/VM provisioning failed: {exc}")
+        if getattr(console, "_verbose", False):
+            console.detail(f"  {type(exc).__name__}")
+        sys.exit(1)
+    except Exception as exc:
+        console.error(f"VM provisioning failed: {exc}")
         sys.exit(1)
 
-    console.success("Spot VM created")
 
-    with console.status("Waiting for SSH..."):
-        ssh_provisioner = SSHProvisioner(config.ssh)
-        ssh_provisioner.wait_until_ready(health.public_ip)
-    console.success("SSH ready")
+def reprovision(config: Config, console: CLIConsole, *, verbose: bool = False) -> None:
+    """Request or execute a serialized destructive VM replacement."""
+    console.operation("Reprovisioning SpotProxy...")
+    supervisor_running = is_supervisor_running()
+    request = _control_request("reprovision") if supervisor_running else None
 
-    with console.status("Provisioning remote server..."):
-        ssh_provisioner.provision(health.public_ip)
-    console.success("SpotProxy server ready")
+    if supervisor_running and request is None:
+        console.error("Supervisor is running but its control socket is unavailable")
+        sys.exit(1)
 
-    console.print()
-    console.kv("Public IP", health.public_ip)
+    if request is not None:
+        if not request.get("accepted"):
+            console.error(
+                f"Reprovision already in progress (request {request.get('request_id', 'unknown')})"
+            )
+            sys.exit(1)
+        request_id = request.get("request_id", "unknown")
+        console.debug(f"Request ID={request_id}")
+        state = _control_status() or {}
+        pid = state.get("pid")
+        if pid:
+            console.debug(f"Supervisor PID={pid}")
+        started = time.monotonic()
+        result, final_state = _wait_for_operational_readiness(
+            config, console, int(pid or 0), verbose=verbose, request_id=str(request_id)
+        )
+        if result == "OPERATIONAL":
+            console.success(f"SpotProxy reprovisioned in {time.monotonic() - started:.1f}s")
+            return
+        if result == "CONVERGING":
+            console.warning("Reprovisioning is taking unusually long; supervisor continues reconciling")
+            return
+        phase = (final_state or {}).get("phase", "unknown")
+        message = (final_state or {}).get("message", "operational readiness was not reached")
+        console.error(f"Reprovision failed during {phase}: {message}")
+        sys.exit(1)
+
+    reconciler = Reconciler(config, verbose=verbose)
+    previous_phase: str | None = None
+
+    def show_phase(phase: str) -> None:
+        nonlocal previous_phase
+        if phase != previous_phase:
+            console.debug(f"reconciliation phase={phase}")
+            previous_phase = phase
+
+    reconciler.progress_callback = show_phase
+    try:
+        result = reconciler.reprovision_full()
+    except ReconciliationError as exc:
+        console.error(f"Reprovision failed: {exc}")
+        sys.exit(1)
+    console.success(result.message)
+    if not is_supervisor_running():
+        service_start(config, console, verbose=verbose)
 
 
 def vm_status(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
@@ -1024,7 +1110,16 @@ def route_remove(
     route_show(config, config_editor, console)
 
 
-def _create_doctor_context(config: Config, vm_public_ip: str | None = None) -> CheckContext:
+def _create_doctor_context(
+    config: Config,
+    vm_public_ip: str | None = None,
+    *,
+    vm_name: str | None = None,
+    vm_instance_id: str | None = None,
+    vm_previous_instance_id: str | None = None,
+    vm_identity_status: str = "UNKNOWN",
+    verbose: bool = False,
+) -> CheckContext:
     """Create the doctor check context from config."""
     router = NftablesRouter()
     return CheckContext(
@@ -1038,6 +1133,11 @@ def _create_doctor_context(config: Config, vm_public_ip: str | None = None) -> C
         routing_ports=config.routing.ports,
         redsocks_config_path="/etc/redsocks.conf",
         vm_public_ip=vm_public_ip,
+        vm_name=vm_name,
+        vm_instance_id=vm_instance_id,
+        vm_previous_instance_id=vm_previous_instance_id,
+        vm_identity_status=vm_identity_status,
+        verbose=verbose,
         ssh_username=config.ssh.username,
         ssh_port=config.ssh.port,
         supervisor_running=is_supervisor_running(),
@@ -1077,6 +1177,14 @@ def _render_report(report: DoctorReport, console: CLIConsole) -> None:
                     console.print(f"    {detail}")
 
 
+def _host_key_repair_from_report(report: DoctorReport) -> HostKeyRepairDecision | None:
+    for check in report.checks:
+        decision = getattr(check, "repair_decision", None)
+        if isinstance(decision, HostKeyRepairDecision) and decision.required:
+            return decision
+    return None
+
+
 def _get_vm_public_ip(compute: GCPCompute, config: Config) -> str | None:
     """Get the VM public IP if the VM is running."""
     name = config.cloud.gcp.instance.name
@@ -1092,11 +1200,42 @@ def _get_vm_public_ip(compute: GCPCompute, config: Config) -> str | None:
     return None
 
 
+def _get_doctor_vm_state(
+    compute: GCPCompute,
+    config: Config,
+) -> tuple[object | None, str | None, str | None, str]:
+    try:
+        instance = compute.get_instance(config.cloud.gcp.instance.name)
+        health = compute.health(instance)
+    except Exception as exc:
+        logging.getLogger("pyspotproxy").debug("VM diagnosis unavailable: %s", exc)
+        return None, None, None, "UNKNOWN"
+    public_ip = health.public_ip if health.running else None
+    tracked_identity = load_vm_identity() or {}
+    current_identity = instance.instance_id if instance else None
+    if current_identity and tracked_identity.get("instance_id") == current_identity:
+        identity_status = "UNCHANGED"
+    elif current_identity:
+        identity_status = "REPLACED" if tracked_identity.get("instance_id") else "NEW"
+    else:
+        identity_status = "UNKNOWN"
+    return instance, public_ip, tracked_identity.get("instance_id"), identity_status
+
+
 def doctor_diagnose(config: Config, console: CLIConsole) -> None:
     """Run doctor diagnostics."""
     compute = GCPCompute(config.cloud.gcp)
-    vm_public_ip = _get_vm_public_ip(compute, config)
-    ctx = _create_doctor_context(config, vm_public_ip)
+    instance, vm_public_ip, previous_identity, identity_status = _get_doctor_vm_state(compute, config)
+    current_identity = instance.instance_id if instance else None
+    ctx = _create_doctor_context(
+        config,
+        vm_public_ip,
+        vm_name=config.cloud.gcp.instance.name,
+        vm_instance_id=current_identity,
+        vm_previous_instance_id=previous_identity,
+        vm_identity_status=identity_status,
+        verbose=getattr(console, "_verbose", False),
+    )
     doctor = Doctor(ctx)
 
     with console.status("Diagnosing..."):
@@ -1139,7 +1278,18 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
     """
     from .reconcile import ReconciliationError, Reconciler
 
-    ctx = _create_doctor_context(config, None)
+    compute = GCPCompute(config.cloud.gcp)
+    instance, vm_public_ip, previous_identity, identity_status = _get_doctor_vm_state(compute, config)
+    current_identity = instance.instance_id if instance else None
+    ctx = _create_doctor_context(
+        config,
+        vm_public_ip,
+        vm_name=config.cloud.gcp.instance.name,
+        vm_instance_id=current_identity,
+        vm_previous_instance_id=previous_identity,
+        vm_identity_status=identity_status,
+        verbose=getattr(console, "_verbose", False),
+    )
     doctor = Doctor(ctx)
 
     console.print()
@@ -1188,6 +1338,35 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
         final_report, _, service_actions = doctor.fix()
         for action in service_actions:
             console.success(action)
+
+    repair_decision = _host_key_repair_from_report(report)
+    if repair_decision is not None:
+        console.print()
+        console.operation("Repairing SSH host identity...")
+        try:
+            provisioner = SSHProvisioner(config.ssh)
+            console.debug(
+                f"Host-key repair decision={repair_decision.reason.value} "
+                f"host={repair_decision.host} "
+                f"previous_instance_id={repair_decision.previous_instance_id or '<none>'} "
+                f"current_instance_id={repair_decision.current_instance_id or '<none>'}"
+            )
+            provisioner.host_keys.repair(repair_decision)
+            console.success("Removed stale known_hosts entry")
+            probe = provisioner.test(repair_decision.host)
+            if not probe.ready:
+                raise SSHReadinessError(
+                    f"SSH host identity refresh did not produce READY: {probe.classification.value}"
+                )
+            save_vm_identity(
+                str(repair_decision.current_instance_id),
+                repair_decision.host,
+            )
+            console.success("SSH host identity refreshed")
+            console.debug("SSH host identity repair successful")
+        except (HostKeyError, SSHReadinessError, SSHTimeoutError) as exc:
+            console.error(f"SSH host identity repair failed: {exc}")
+            sys.exit(1)
 
     compute = GCPCompute(config.cloud.gcp)
     vm_public_ip = _get_vm_public_ip(compute, config)
@@ -1265,6 +1444,11 @@ def parse_args() -> argparse.Namespace:
     subparsers.add_parser(
         "provision",
         help="Provision the configured Spot VM",
+    )
+
+    subparsers.add_parser(
+        "reprovision",
+        help="Replace the Spot VM and restore operational service",
     )
 
     subparsers.add_parser(
@@ -1457,6 +1641,7 @@ def parse_args() -> argparse.Namespace:
     help_tunnel_subparsers.add_parser("restart", help="Show tunnel restart help")
 
     help_subparsers.add_parser("start", help="Show start help")
+    help_subparsers.add_parser("reprovision", help="Show reprovision help")
     help_subparsers.add_parser("stop", help="Show stop help")
     help_subparsers.add_parser("status", help="Show status help")
 
@@ -1525,6 +1710,9 @@ def main() -> None:
         case "provision":
             provision(compute, config, console)
 
+        case "reprovision":
+            reprovision(config, console, verbose=args.verbose)
+
         case "vm-status":
             vm_status(compute, config, console)
 
@@ -1580,7 +1768,7 @@ def main() -> None:
                     show_help(["tunnel"], style=cli_style, monochrome=monochrome)
                 else:
                     show_help(["tunnel", args.help_tunnel_command], style=cli_style, monochrome=monochrome)
-            elif args.help_command in ("start", "stop", "status"):
+            elif args.help_command in ("start", "stop", "status", "reprovision"):
                 show_help([args.help_command], style=cli_style, monochrome=monochrome)
             else:
                 show_help([args.help_command], style=cli_style, monochrome=monochrome)
