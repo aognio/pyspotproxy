@@ -63,6 +63,7 @@ class HelpFormatter:
         self._console.print("  [run]--cli-style[/run]         [secondary]Terminal symbol style (unicode/ascii)[/secondary]")
         self._console.print("  [run]--monochrome[/run]        [secondary]Disable colors[/secondary]")
         self._console.print("  [run]-v, --verbose[/run]       [secondary]Show detailed diagnostics and enable debug logging[/secondary]")
+        self._console.print("  [run]--sudo[/run]              [secondary]Allow narrowly scoped non-interactive sudo operations[/secondary]")
         self._console.print("  [run]--version[/run]           [secondary]Show version[/secondary]")
         self._console.print("  [run]-h, --help[/run]          [secondary]Show help[/secondary]")
         self._console.print()

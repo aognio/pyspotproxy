@@ -29,9 +29,10 @@ from .doctor import (
 from .monitoring import SpotProxyMonitor
 from .proxy import ProxyChecker
 from .reconcile import ReconciliationError, Reconciler
-from .routing import NftablesRouter, RedsocksManager, RoutingStatus, UserStatus
+from .routing import NftablesRouter, RedsocksManager, RoutingStatus, TransparentPathProbe, UserStatus
 from .runtime import OperationalState, SystemState
 from .runtime import get_runtime_paths, load_vm_identity, save_vm_identity
+from .runtime_options import RuntimeOptions, PrivilegeUnavailable, PrivilegedRunner
 from .ssh import HostKeyError, SSHConnectionError, SSHProvisioner, SSHReadinessError, SSHTimeoutError
 from .ssh.hostkeys import HostKeyRepairDecision
 from .supervisor import (
@@ -143,7 +144,7 @@ def _wait_for_operational_readiness(
     return "CONVERGING", state
 
 
-def service_status(config: Config, console: CLIConsole) -> None:
+def service_status(config: Config, console: CLIConsole, *, allow_sudo: bool | None = None) -> None:
     """Show comprehensive SpotProxy operational status.
 
     This is the top-level status command that shows:
@@ -154,7 +155,7 @@ def service_status(config: Config, console: CLIConsole) -> None:
     - Routing state
     - Proxy health
     """
-    reconciler = Reconciler(config)
+    reconciler = Reconciler(config, allow_sudo=True if allow_sudo is None else allow_sudo)
     state = reconciler.inspect()
 
     if state.operational == OperationalState.HEALTHY:
@@ -210,6 +211,7 @@ def service_start(
     console: CLIConsole,
     foreground: bool = False,
     verbose: bool = False,
+    allow_sudo: bool | None = None,
 ) -> None:
     """Start SpotProxy as a managed service.
 
@@ -256,9 +258,15 @@ def service_start(
     if foreground:
         console.detail("Running in foreground mode")
         if verbose:
-            exit_code = run_supervisor(config, verbose=True)
+            if allow_sudo is None:
+                exit_code = run_supervisor(config, verbose=True)
+            else:
+                exit_code = run_supervisor(config, verbose=True, allow_sudo=allow_sudo)
         else:
-            exit_code = run_supervisor(config)
+            if allow_sudo is None:
+                exit_code = run_supervisor(config)
+            else:
+                exit_code = run_supervisor(config, allow_sudo=allow_sudo)
         sys.exit(exit_code)
 
     read_fd, write_fd = os.pipe()
@@ -277,7 +285,10 @@ def service_start(
         os.close(devnull)
 
         try:
-            exit_code = run_supervisor(config, startup_fd=write_fd, verbose=verbose)
+            if allow_sudo is None:
+                exit_code = run_supervisor(config, startup_fd=write_fd, verbose=verbose)
+            else:
+                exit_code = run_supervisor(config, startup_fd=write_fd, verbose=verbose, allow_sudo=allow_sudo)
         except Exception as exc:
             log_exception(log, "Background supervisor failed before startup", exc)
             failure = json.dumps(
@@ -364,7 +375,7 @@ def service_start(
         console.detail("  Run `pyspotproxy status` to check progress.")
 
 
-def service_stop(config: Config, console: CLIConsole) -> None:
+def service_stop(config: Config, console: CLIConsole, *, allow_sudo: bool | None = None) -> None:
     """Stop SpotProxy completely.
 
     This intentionally destroys the VM and converges toward the DOWN state.
@@ -392,7 +403,7 @@ def service_stop(config: Config, console: CLIConsole) -> None:
 
     console.print()
     console.operation("Removing routing...")
-    router = NftablesRouter()
+    router = NftablesRouter(allow_sudo=True if allow_sudo is None else allow_sudo)
     try:
         router.disable()
         console.success("Routing removed")
@@ -601,9 +612,9 @@ def tunnel_restart(compute: GCPCompute, config: Config, console: CLIConsole) -> 
         sys.exit(1)
 
 
-def provision(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
+def provision(compute: GCPCompute, config: Config, console: CLIConsole, *, allow_sudo: bool = False) -> None:
     name = config.cloud.gcp.instance.name
-    reconciler = Reconciler(config, verbose=getattr(console, "_verbose", False))
+    reconciler = Reconciler(config, verbose=getattr(console, "_verbose", False), allow_sudo=allow_sudo)
     try:
         with console.status(f"Preparing Spot VM '{name}'..."):
             reconciler.reconcile_vm()
@@ -628,7 +639,7 @@ def provision(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
         sys.exit(1)
 
 
-def reprovision(config: Config, console: CLIConsole, *, verbose: bool = False) -> None:
+def reprovision(config: Config, console: CLIConsole, *, verbose: bool = False, allow_sudo: bool = False) -> None:
     """Request or execute a serialized destructive VM replacement."""
     console.operation("Reprovisioning SpotProxy...")
     supervisor_running = is_supervisor_running()
@@ -665,7 +676,7 @@ def reprovision(config: Config, console: CLIConsole, *, verbose: bool = False) -
         console.error(f"Reprovision failed during {phase}: {message}")
         sys.exit(1)
 
-    reconciler = Reconciler(config, verbose=verbose)
+    reconciler = Reconciler(config, verbose=verbose, allow_sudo=allow_sudo)
     previous_phase: str | None = None
 
     def show_phase(phase: str) -> None:
@@ -682,7 +693,7 @@ def reprovision(config: Config, console: CLIConsole, *, verbose: bool = False) -
         sys.exit(1)
     console.success(result.message)
     if not is_supervisor_running():
-        service_start(config, console, verbose=verbose)
+        service_start(config, console, verbose=verbose, allow_sudo=allow_sudo)
 
 
 def vm_status(compute: GCPCompute, config: Config, console: CLIConsole) -> None:
@@ -818,13 +829,21 @@ def _get_routing_status(
     config: Config,
     config_editor: ConfigEditor,
     console: CLIConsole,
+    options: RuntimeOptions | None = None,
 ) -> RoutingStatus:
     """Get current routing status by querying runtime state."""
-    router = NftablesRouter()
-    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
+    allow_sudo = options.allow_sudo if options else True
+    router = NftablesRouter(allow_sudo=allow_sudo)
+    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel, allow_sudo=allow_sudo)
 
-    active = router.is_active()
-    runtime_users = router.get_runtime_users()
+    try:
+        active = router.is_active()
+        runtime_users = router.get_runtime_users()
+    except PrivilegeUnavailable:
+        return RoutingStatus(
+            active=False, users=(), ports=config.routing.ports,
+            redsocks_listening=False, socks_ready=False, policy=None,
+        )
     config_users = list(config.routing.users)
     config_uids = []
 
@@ -846,6 +865,13 @@ def _get_routing_status(
 
     socks_ready = redsocks.is_listening()
     redsocks_listening = socks_ready
+    try:
+        policy = router.inspect_policy(
+            config.routing.ports,
+            config.routing.redsocks.bind_port,
+        )
+    except PrivilegeUnavailable:
+        policy = None
 
     return RoutingStatus(
         active=active,
@@ -853,6 +879,7 @@ def _get_routing_status(
         ports=config.routing.ports,
         redsocks_listening=redsocks_listening,
         socks_ready=socks_ready,
+        policy=policy,
     )
 
 
@@ -860,13 +887,18 @@ def route_show(
     config: Config,
     config_editor: ConfigEditor,
     console: CLIConsole,
+    options: RuntimeOptions | None = None,
 ) -> None:
     """Show routing status."""
-    status = _get_routing_status(config, config_editor, console)
+    status = _get_routing_status(config, config_editor, console, options)
 
-    if status.active:
+    policy_healthy = status.policy is None or status.policy.healthy
+    if status.active and policy_healthy:
         sym = console._symbols["running"]
         console.print(f"{sym} SpotProxy routing active")
+    elif status.active:
+        sym = console._symbols["warning"]
+        console.print(f"{sym} SpotProxy routing DEGRADED")
     else:
         sym = console._symbols["inactive"]
         console.print(f"{sym} SpotProxy routing inactive")
@@ -891,18 +923,34 @@ def route_show(
     console.kv("Redsocks", redsocks_addr)
     socks_addr = f"{config.tunnel.bind_host}:{config.tunnel.bind_port}"
     console.kv("SOCKS", socks_addr)
+    policy = status.policy
+    if policy is not None:
+        console.print()
+        console.print("  Web routing")
+        mark = console._symbols["success"] if policy.ipv4_web_proxy else console._symbols["failure"]
+        console.print(f"    {mark} IPv4 TCP 80/443  {'proxied via redsocks' if policy.ipv4_web_proxy else 'NOT PROXIED'}")
+        mark = console._symbols["success"] if policy.quic_blocked else console._symbols["failure"]
+        console.print(f"    {mark} UDP 443          {'blocked (QUIC leak protection)' if policy.quic_blocked else 'NOT BLOCKED'}")
+        mark = console._symbols["success"] if policy.ipv6_blocked else console._symbols["failure"]
+        console.print(f"    {mark} IPv6             {'blocked (leak protection)' if policy.ipv6_blocked else 'NOT BLOCKED'}")
+        console.print(f"    {console._symbols['warning']} DNS              direct/system resolver")
+        if policy.missing:
+            console.print("  [warning]Routing policy DEGRADED[/warning]")
 
 
 def route_enable(
     config: Config,
     config_editor: ConfigEditor,
     console: CLIConsole,
+    *,
+    options: RuntimeOptions | None = None,
 ) -> None:
     """Enable routing for configured users."""
     from .routing import NftablesError, RedsocksError, SubprocessTimeout
 
-    router = NftablesRouter()
-    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
+    options = options or RuntimeOptions(verbose=getattr(console, "_verbose", False))
+    router = NftablesRouter(allow_sudo=options.allow_sudo)
+    redsocks = RedsocksManager(config.routing.redsocks, config.tunnel, allow_sudo=options.allow_sudo)
     compute = GCPCompute(config.cloud.gcp)
 
     console.info("Validating configuration...")
@@ -988,15 +1036,45 @@ def route_enable(
             console.print(f"  {line}")
         sys.exit(1)
 
+    policy = router.inspect_policy(config.routing.ports, config.routing.redsocks.bind_port)
+    if not policy.healthy:
+        console.error("Routing policy verification failed")
+        for missing in policy.missing:
+            console.detail(f"  Missing: {missing}")
+        sys.exit(1)
+    console.success("IPv4 proxy, QUIC, and IPv6 leak-protection rules verified")
+
+    if vm_ip and tunnel_healthy:
+        for username in config.routing.users:
+            probe = TransparentPathProbe(allow_sudo=options.allow_sudo).probe(
+                username,
+                config.proxy.check_url,
+                vm_ip,
+                timeout=min(config.proxy.check_timeout, 10),
+            )
+            if not probe.success:
+                if probe.classification == "INSUFFICIENT_PRIVILEGE":
+                    console.warning(f"Transparent routing not verified for {username}")
+                    console.detail("  Reason   insufficient privilege")
+                    console.detail("  Hint     rerun with --sudo")
+                    continue
+                console.error(f"Transparent routing verification failed for {username}: {probe.classification}")
+                if probe.error:
+                    console.detail(f"  {probe.error}")
+                sys.exit(1)
+            console.success(f"Transparent proxy verified for {username} (exit IP {probe.observed_ip})")
+
     console.success("Routing enabled")
     console.print()
-    route_show(config, config_editor, console)
+    route_show(config, config_editor, console, options)
 
 
 def route_disable(
     config: Config,
     config_editor: ConfigEditor,
     console: CLIConsole,
+    *,
+    options: RuntimeOptions | None = None,
 ) -> None:
     """Disable routing.
     
@@ -1004,8 +1082,11 @@ def route_disable(
     Does NOT modify persistent config or affect unrelated processes.
     Idempotent - safe to run when routing is already disabled.
     """
-    router = NftablesRouter()
-    if not router.is_active():
+    options = options or RuntimeOptions(verbose=getattr(console, "_verbose", False))
+    router = NftablesRouter(allow_sudo=options.allow_sudo)
+    if not router.is_active() and not router.inspect_policy(
+        config.routing.ports, config.routing.redsocks.bind_port
+    ).active:
         console.print()
         sym = console._symbols["inactive"]
         console.print(f"{sym} SpotProxy routing already disabled")
@@ -1030,6 +1111,8 @@ def route_add(
     config: Config,
     config_editor: ConfigEditor,
     console: CLIConsole,
+    *,
+    options: RuntimeOptions | None = None,
 ) -> None:
     """Add users to routing.
     
@@ -1038,7 +1121,8 @@ def route_add(
     """
     from .routing import NftablesError, SubprocessTimeout
 
-    router = NftablesRouter()
+    options = options or RuntimeOptions(verbose=getattr(console, "_verbose", False))
+    router = NftablesRouter(allow_sudo=options.allow_sudo)
     routing_active = router.is_active()
 
     console.info("Validating users...")
@@ -1076,7 +1160,7 @@ def route_add(
         sys.exit(1)
 
     console.print()
-    route_show(config, config_editor, console)
+    route_show(config, config_editor, console, options)
 
 
 def route_remove(
@@ -1085,9 +1169,12 @@ def route_remove(
     config: Config,
     config_editor: ConfigEditor,
     console: CLIConsole,
+    *,
+    options: RuntimeOptions | None = None,
 ) -> None:
     """Remove users from routing."""
-    router = NftablesRouter()
+    options = options or RuntimeOptions(verbose=getattr(console, "_verbose", False))
+    router = NftablesRouter(allow_sudo=options.allow_sudo)
 
     console.info("Removing from runtime routing...")
     for username in usernames:
@@ -1107,7 +1194,7 @@ def route_remove(
                 console.detail(f"  {username} not in config")
 
     console.print()
-    route_show(config, config_editor, console)
+    route_show(config, config_editor, console, options)
 
 
 def _create_doctor_context(
@@ -1119,9 +1206,14 @@ def _create_doctor_context(
     vm_previous_instance_id: str | None = None,
     vm_identity_status: str = "UNKNOWN",
     verbose: bool = False,
+    allow_sudo: bool = False,
 ) -> CheckContext:
     """Create the doctor check context from config."""
-    router = NftablesRouter()
+    router = NftablesRouter(allow_sudo=allow_sudo)
+    try:
+        routing_active = router.is_active()
+    except PrivilegeUnavailable:
+        routing_active = False
     return CheckContext(
         ssh_private_key=config.ssh.private_key,
         ssh_public_key=config.ssh.public_key,
@@ -1141,9 +1233,10 @@ def _create_doctor_context(
         ssh_username=config.ssh.username,
         ssh_port=config.ssh.port,
         supervisor_running=is_supervisor_running(),
-        routing_active=router.is_active(),
+        routing_active=routing_active,
         proxy_check_url=config.proxy.check_url,
         proxy_check_timeout=config.proxy.check_timeout,
+        allow_sudo=allow_sudo,
     )
 
 
@@ -1222,8 +1315,9 @@ def _get_doctor_vm_state(
     return instance, public_ip, tracked_identity.get("instance_id"), identity_status
 
 
-def doctor_diagnose(config: Config, console: CLIConsole) -> None:
+def doctor_diagnose(config: Config, console: CLIConsole, *, options: RuntimeOptions | None = None) -> None:
     """Run doctor diagnostics."""
+    options = options or RuntimeOptions(verbose=getattr(console, "_verbose", False))
     compute = GCPCompute(config.cloud.gcp)
     instance, vm_public_ip, previous_identity, identity_status = _get_doctor_vm_state(compute, config)
     current_identity = instance.instance_id if instance else None
@@ -1235,6 +1329,7 @@ def doctor_diagnose(config: Config, console: CLIConsole) -> None:
         vm_previous_instance_id=previous_identity,
         vm_identity_status=identity_status,
         verbose=getattr(console, "_verbose", False),
+        allow_sudo=options.allow_sudo,
     )
     doctor = Doctor(ctx)
 
@@ -1266,7 +1361,7 @@ def doctor_diagnose(config: Config, console: CLIConsole) -> None:
             console.print("[secondary]Run: pyspotproxy doctor fix[/secondary]")
 
 
-def doctor_fix(config: Config, console: CLIConsole) -> None:
+def doctor_fix(config: Config, console: CLIConsole, *, options: RuntimeOptions | None = None) -> None:
     """Repair environmental/operational issues.
 
     Doctor fix handles:
@@ -1278,6 +1373,7 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
     """
     from .reconcile import ReconciliationError, Reconciler
 
+    options = options or RuntimeOptions(verbose=getattr(console, "_verbose", False))
     compute = GCPCompute(config.cloud.gcp)
     instance, vm_public_ip, previous_identity, identity_status = _get_doctor_vm_state(compute, config)
     current_identity = instance.instance_id if instance else None
@@ -1289,6 +1385,7 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
         vm_previous_instance_id=previous_identity,
         vm_identity_status=identity_status,
         verbose=getattr(console, "_verbose", False),
+        allow_sudo=options.allow_sudo,
     )
     doctor = Doctor(ctx)
 
@@ -1374,7 +1471,7 @@ def doctor_fix(config: Config, console: CLIConsole) -> None:
         console.print()
         console.operation("Verifying service path...")
         try:
-            reconciler = Reconciler(config)
+            reconciler = Reconciler(config, verbose=options.verbose, allow_sudo=options.allow_sudo)
             result = reconciler.reconcile_full(enable_routing=True)
             if result.success:
                 console.success("Service path operational")
@@ -1434,6 +1531,11 @@ def parse_args() -> argparse.Namespace:
         "--verbose",
         action="store_true",
         help="Show detailed diagnostics and enable debug logging",
+    )
+    parser.add_argument(
+        "--sudo",
+        action="store_true",
+        help="Allow narrowly scoped non-interactive sudo operations",
     )
 
     subparsers = parser.add_subparsers(
@@ -1665,6 +1767,7 @@ def main() -> None:
         sys.exit(0)
 
     configure_logging(args.verbose)
+    options = RuntimeOptions(verbose=args.verbose, allow_sudo=args.sudo)
     log = logging.getLogger("pyspotproxy")
     log.debug("Loading configuration: %s", args.config)
     config = Config.from_file(args.config)
@@ -1700,30 +1803,38 @@ def main() -> None:
         style=cli_style,
         monochrome=monochrome,
         animations=animations,
-        verbose=args.verbose,
+        verbose=options.verbose,
     )
+
+    if options.allow_sudo:
+        try:
+            PrivilegedRunner(allow_sudo=True).preflight()
+            console.debug("Privilege mode allow_sudo=True capability=AVAILABLE")
+        except PrivilegeUnavailable as exc:
+            console.error(f"Non-interactive sudo unavailable: {exc}")
+            sys.exit(1)
 
     compute = GCPCompute(config.cloud.gcp)
     config_editor = ConfigEditor(args.config)
 
     match args.command:
         case "provision":
-            provision(compute, config, console)
+            provision(compute, config, console, allow_sudo=options.allow_sudo)
 
         case "reprovision":
-            reprovision(config, console, verbose=args.verbose)
+            reprovision(config, console, verbose=options.verbose, allow_sudo=options.allow_sudo)
 
         case "vm-status":
             vm_status(compute, config, console)
 
         case "status":
-            service_status(config, console)
+            service_status(config, console, allow_sudo=options.allow_sudo)
 
         case "start":
-            service_start(config, console, foreground=args.foreground, verbose=args.verbose)
+            service_start(config, console, foreground=args.foreground, verbose=args.verbose, allow_sudo=options.allow_sudo)
 
         case "stop":
-            service_stop(config, console)
+            service_stop(config, console, allow_sudo=options.allow_sudo)
 
         case "monitor":
             monitor(compute, config, console)
@@ -1776,17 +1887,17 @@ def main() -> None:
 
         case "route":
             if args.route_command is None:
-                route_show(config, config_editor, console)
+                route_show(config, config_editor, console, options)
             else:
                 match args.route_command:
                     case "enable":
-                        route_enable(config, config_editor, console)
+                        route_enable(config, config_editor, console, options=options)
 
                     case "disable":
-                        route_disable(config, config_editor, console)
+                        route_disable(config, config_editor, console, options=options)
 
                     case "status":
-                        route_show(config, config_editor, console)
+                        route_show(config, config_editor, console, options=options)
 
                     case "add":
                         route_add(
@@ -1795,6 +1906,7 @@ def main() -> None:
                             config,
                             config_editor,
                             console,
+                            options=options,
                         )
 
                     case "remove":
@@ -1804,13 +1916,14 @@ def main() -> None:
                             config,
                             config_editor,
                             console,
+                            options=options,
                         )
 
         case "doctor":
             if args.doctor_command is None or args.doctor_command == "diagnose":
-                doctor_diagnose(config, console)
+                doctor_diagnose(config, console, options=options)
             elif args.doctor_command == "fix":
-                doctor_fix(config, console)
+                doctor_fix(config, console, options=options)
 
 
 if __name__ == "__main__":

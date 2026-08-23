@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import RedsocksConfig, TunnelConfig
+from ..runtime_options import PrivilegeUnavailable, PrivilegedRunner
 
 
 _logger = logging.getLogger(__name__)
@@ -52,10 +53,12 @@ class RedsocksManager:
         redsocks_config: RedsocksConfig,
         tunnel_config: TunnelConfig,
         config_path: str | Path = "/etc/redsocks.conf",
+        allow_sudo: bool = True,
     ) -> None:
         self._config = redsocks_config
         self._tunnel_config = tunnel_config
         self._config_path = Path(config_path)
+        self._privileged = PrivilegedRunner(allow_sudo=allow_sudo)
 
     def expected_values(self) -> dict[str, str]:
         return {
@@ -168,7 +171,10 @@ class RedsocksManager:
         return subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)
 
     def _systemctl_privileged(self, args: list[str]) -> subprocess.CompletedProcess[str]:
-        command = ["sudo", "-n", "systemctl", *args]
+        try:
+            command = self._privileged.command(["systemctl", *args])
+        except PrivilegeUnavailable as exc:
+            raise RedsocksError(str(exc)) from exc
         _logger.debug("Executing privileged system service command: %s", command)
         return subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)
 
@@ -208,7 +214,7 @@ class RedsocksManager:
         """Confirm the listener is a redsocks process using this config."""
         try:
             result = subprocess.run(
-                ["sudo", "-n", "ss", "-tlnp", f"sport = :{self._config.bind_port}"],
+                self._privileged.command(["ss", "-tlnp", f"sport = :{self._config.bind_port}" ]),
                 capture_output=True,
                 text=True,
                 check=False,

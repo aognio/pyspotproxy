@@ -18,6 +18,7 @@ from .models import (
     PackageManager,
     RedsocksState,
 )
+from ..runtime_options import PrivilegedRunner
 
 
 _logger = logging.getLogger(__name__)
@@ -34,13 +35,11 @@ class PrivilegeEscalator(Protocol):
 class SudoPrivilegeEscalator:
     """Runs commands using sudo -n (non-interactive)."""
 
+    def __init__(self, allow_sudo: bool = True) -> None:
+        self._runner = PrivilegedRunner(allow_sudo=allow_sudo)
+
     def run(self, cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["sudo", "-n"] + cmd,
-            capture_output=True,
-            text=True,
-            check=check,
-        )
+        return self._runner.run(cmd, capture_output=True, text=True, check=check)
 
 
 class PackageManagerAdapter(Protocol):
@@ -160,7 +159,7 @@ class Doctor:
         package_manager: PackageManagerAdapter | None = None,
     ) -> None:
         self._ctx = ctx
-        self._privileger = privileger or SudoPrivilegeEscalator()
+        self._privileger = privileger or SudoPrivilegeEscalator(allow_sudo=ctx.allow_sudo)
         self._package_manager = package_manager
         self._systemd_checker = SystemdChecker(self._privileger)
 
@@ -220,6 +219,7 @@ class Doctor:
             RedsocksConfig(self._ctx.redsocks_bind_host, self._ctx.redsocks_bind_port),
             TunnelConfig(self._ctx.tunnel_bind_host, self._ctx.tunnel_bind_port),
             config_path=self._ctx.redsocks_config_path,
+            allow_sudo=self._ctx.allow_sudo,
         )
 
     def _repair_redsocks_config(self) -> tuple[bool, str]:
@@ -287,7 +287,11 @@ class Doctor:
             return report, None, ()
 
         if self._package_manager is None:
-            self._package_manager = _get_package_manager()
+            detected = AptPackageManager.detect()
+            self._package_manager = (
+                AptPackageManager(SudoPrivilegeEscalator(self._ctx.allow_sudo))
+                if detected == PackageManager.APT else None
+            )
 
         packages_to_install = self.get_missing_packages()
         install_result: PackageInstallResult | None = None
@@ -299,6 +303,12 @@ class Doctor:
 
         final_report = self.diagnose()
         config_changed = False
+        transparent_path_failed = any(
+            check.name == "Leak protection"
+            and check.fixable
+            and check.message.startswith("TRANSPARENT_PATH_FAILED")
+            for check in final_report.checks
+        )
         config_checks = [check for check in final_report.checks if check.name == "Redsocks"]
         if any(check.status == DoctorCheckStatus.ERROR and "configuration" in check.message.lower() for check in config_checks):
             success, message = self._repair_redsocks_config()
@@ -308,7 +318,9 @@ class Doctor:
             config_changed = True
             final_report = self.diagnose()
 
-        success, actions = self._ensure_redsocks_service(restart=config_changed)
+        success, actions = self._ensure_redsocks_service(
+            restart=config_changed or transparent_path_failed
+        )
         service_messages.extend(actions)
         if not success:
             return final_report, install_result, tuple(service_messages)

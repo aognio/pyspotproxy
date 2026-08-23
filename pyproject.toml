@@ -1,7 +1,7 @@
 [project]
 name = "pyspotproxy"
 version = "0.1.0"
-description = "Single-proxy GCP Spot VM SOCKS gateway for selected Linux users"
+description = "Single-proxy GCP VM SOCKS gateway for selected Linux users"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [

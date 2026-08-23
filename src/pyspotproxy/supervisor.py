@@ -50,11 +50,15 @@ class Supervisor:
         config: Config,
         interval: int | None = None,
         verbose: bool = False,
+        allow_sudo: bool | None = None,
     ) -> None:
         self._config = config
         self._interval = config.monitoring.interval if interval is None else interval
         self._verbose = verbose
-        self._reconciler = Reconciler(config, verbose=verbose)
+        if allow_sudo is None:
+            self._reconciler = Reconciler(config, verbose=verbose)
+        else:
+            self._reconciler = Reconciler(config, verbose=verbose, allow_sudo=allow_sudo)
         self._running = Event()
         self._stop_event = Event()
         self._started = Event()
@@ -403,6 +407,7 @@ def run_supervisor(
     interval: int | None = None,
     startup_fd: int | None = None,
     verbose: bool = False,
+    allow_sudo: bool | None = None,
 ) -> int:
     """Run the supervisor directly (foreground mode).
 
@@ -417,7 +422,10 @@ def run_supervisor(
     Returns:
         Exit code (0 = clean shutdown, non-zero = error)
     """
-    supervisor = Supervisor(config, interval, verbose=verbose)
+    if allow_sudo is None:
+        supervisor = Supervisor(config, interval, verbose=verbose)
+    else:
+        supervisor = Supervisor(config, interval, verbose=verbose, allow_sudo=allow_sudo)
 
     def sigterm_handler(signum, frame):
         _logger.info("Received SIGTERM, stopping supervisor...")

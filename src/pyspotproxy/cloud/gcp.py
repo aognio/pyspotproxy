@@ -89,57 +89,90 @@ class GCPCompute:
         ssh_public_key: str,
     ) -> Instance:
         cfg = self.config.instance
-        _logger.debug(
-            "Creating GCP Spot VM name=%s machine_type=%s zone=%s provisioning_model=%s",
-            cfg.name,
-            cfg.machine_type,
-            self.config.zone,
-            "SPOT" if cfg.spot else "STANDARD",
+        zones = [self.config.zone, *self.config.preferred_zones]
+
+        for zone in zones:
+            _logger.debug(
+                "Creating GCP VM name=%s machine_type=%s zone=%s provisioning_model=%s",
+                cfg.name,
+                cfg.machine_type,
+                zone,
+                "SPOT" if cfg.spot else "STANDARD",
+            )
+
+            gcp_instance = self._build_instance_resource(
+                zone, ssh_username, ssh_public_key
+            )
+
+            try:
+                started = time.monotonic()
+                operation = self._instances.insert(
+                    project=self.config.project,
+                    zone=zone,
+                    instance_resource=gcp_instance,
+                )
+                operation.result()
+                _logger.debug(
+                    "GCP instance creation operation completed for %s zone=%s latency=%.3fs",
+                    cfg.name,
+                    zone,
+                    time.monotonic() - started,
+                )
+            except Exception as exc:
+                _logger.warning(
+                    "Failed to create instance %s in zone %s: %s",
+                    cfg.name,
+                    zone,
+                    exc,
+                )
+                continue
+
+            instance = self.get_instance(cfg.name)
+            if instance is None:
+                raise RuntimeError(
+                    f"Instance {cfg.name!r} disappeared after creation"
+                )
+
+            return instance
+
+        raise RuntimeError(
+            f"Failed to create instance {cfg.name!r} in any zone: "
+            f"{', '.join(zones)}"
         )
 
-        gcp_instance = compute_v1.Instance(
+    def _build_instance_resource(
+        self,
+        zone: str,
+        ssh_username: str,
+        ssh_public_key: str,
+    ) -> compute_v1.Instance:
+        cfg = self.config.instance
+
+        tags = compute_v1.Tags(items=list(cfg.tags)) if cfg.tags else None
+
+        return compute_v1.Instance(
             name=cfg.name,
-            machine_type=self._machine_type_url(),
-            disks=[self._build_boot_disk()],
+            machine_type=self._machine_type_url(zone),
+            disks=[self._build_boot_disk(zone)],
             network_interfaces=[self._build_network_interface()],
             metadata=self._build_metadata(
                 ssh_username,
                 ssh_public_key,
             ),
             scheduling=self._build_scheduling(),
+            tags=tags,
         )
 
-        started = time.monotonic()
-        operation = self._instances.insert(
-            project=self.config.project,
-            zone=self.config.zone,
-            instance_resource=gcp_instance,
-        )
-
-        operation.result()
-        _logger.debug(
-            "GCP instance creation operation completed for %s latency=%.3fs",
-            cfg.name,
-            time.monotonic() - started,
-        )
-
-        instance = self.get_instance(cfg.name)
-
-        if instance is None:
-            raise RuntimeError(
-                f"Instance {cfg.name!r} disappeared after creation"
-            )
-
-        return instance
-
-    def _machine_type_url(self) -> str:
+    def _machine_type_url(self, zone: str | None = None) -> str:
+        zone = zone or self.config.zone
         return (
-            f"zones/{self.config.zone}/machineTypes/"
+            f"zones/{zone}/machineTypes/"
             f"{self.config.instance.machine_type}"
         )
 
 
-    def _build_boot_disk(self) -> compute_v1.AttachedDisk:
+    def _build_boot_disk(self, zone: str | None = None) -> compute_v1.AttachedDisk:
+        zone = zone or self.config.zone
         cfg = self.config.instance
 
         return compute_v1.AttachedDisk(
@@ -149,7 +182,7 @@ class GCPCompute:
                 source_image=self._get_source_image(),
                 disk_size_gb=cfg.disk_size_gb,
                 disk_type=(
-                    f"zones/{self.config.zone}/diskTypes/"
+                    f"zones/{zone}/diskTypes/"
                     f"{cfg.disk_type}"
                 ),
             ),
@@ -186,14 +219,18 @@ class GCPCompute:
 
 
     def _build_scheduling(self) -> compute_v1.Scheduling | None:
-        if not self.config.instance.spot:
-            return None
+        cfg = self.config.instance
+
+        if cfg.spot:
+            return compute_v1.Scheduling(
+                provisioning_model="SPOT",
+                instance_termination_action="DELETE",
+                automatic_restart=False,
+                on_host_maintenance="TERMINATE",
+            )
 
         return compute_v1.Scheduling(
-            provisioning_model="SPOT",
-            instance_termination_action="DELETE",
-            automatic_restart=False,
-            on_host_maintenance="TERMINATE",
+            automatic_restart=cfg.automatic_restart,
         )
 
     def health(self, instance: Instance | None) -> HealthStatus:

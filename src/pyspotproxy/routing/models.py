@@ -19,3 +19,4 @@ class RoutingStatus:
     ports: tuple[int, ...]
     redsocks_listening: bool
     socks_ready: bool
+    policy: object | None = None

@@ -25,8 +25,12 @@ from .models import (
     RedsocksDiagnosis,
     RedsocksState,
 )
-from ..config import RedsocksConfig, TunnelConfig
+from ..config import ProxyConfig, RedsocksConfig, TunnelConfig
 from ..routing.redsocks import RedsocksManager
+from ..routing.nftables import NftablesRouter
+from ..routing.transparent import TransparentPathProbe
+from ..proxy.checker import ProxyChecker
+from ..runtime_options import PrivilegeUnavailable
 from ..ssh.hostkeys import decide_host_key_repair
 
 
@@ -54,6 +58,7 @@ class CheckContext:
     proxy_check_url: str = "https://ifconfig.me/ip"
     proxy_check_timeout: int = 10
     verbose: bool = False
+    allow_sudo: bool = False
 
 
 class Check:
@@ -437,7 +442,7 @@ class SOCKSPortCheck(Check):
         super().__init__("SOCKS tunnel", "Runtime")
 
     def run(self, ctx: CheckContext) -> DoctorCheck:
-        privileger = SudoPrivilegeEscalator()
+        privileger = SudoPrivilegeEscalator(allow_sudo=ctx.allow_sudo)
         diagnoser = SOCKSTunnelDiagnoser(
             bind_host=ctx.tunnel_bind_host,
             bind_port=ctx.tunnel_bind_port,
@@ -525,7 +530,7 @@ class RedsocksPortCheck(Check):
         super().__init__("Redsocks", "Runtime")
 
     def run(self, ctx: CheckContext) -> DoctorCheck:
-        privileger = SudoPrivilegeEscalator()
+        privileger = SudoPrivilegeEscalator(allow_sudo=ctx.allow_sudo)
         diagnoser = RedsocksDiagnoser(
             bind_host=ctx.redsocks_bind_host,
             bind_port=ctx.redsocks_bind_port,
@@ -539,6 +544,7 @@ class RedsocksPortCheck(Check):
             RedsocksConfig(ctx.redsocks_bind_host, ctx.redsocks_bind_port),
             TunnelConfig(ctx.tunnel_bind_host, ctx.tunnel_bind_port),
             config_path=ctx.redsocks_config_path,
+            allow_sudo=ctx.allow_sudo,
         )
         return self._make_check(
             ctx,
@@ -846,9 +852,93 @@ def get_all_checks(ctx: CheckContext) -> list[Check]:
     checks.append(SOCKSPortCheck())
     checks.append(RedsocksPortCheck())
     checks.append(RoutingPortsCheck(ctx.routing_ports))
+    checks.append(RoutingPolicyCheck())
     checks.append(ManagedTunnelHealthCheck())
 
     return checks
+
+
+class RoutingPolicyCheck(Check):
+    """Inspect fail-closed nftables policy and the UID-specific data path."""
+
+    def __init__(self) -> None:
+        super().__init__("Leak protection", "Routing")
+
+    def run(self, ctx: CheckContext) -> DoctorCheck:
+        router = NftablesRouter(allow_sudo=ctx.allow_sudo)
+        try:
+            policy = router.inspect_policy(ctx.routing_ports, ctx.redsocks_bind_port)
+        except PrivilegeUnavailable:
+            return DoctorCheck(
+                name=self.name, category=self.category,
+                status=DoctorCheckStatus.WARNING,
+                message="unverified (nftables inspection requires privilege)",
+                details=("Hint           rerun with --sudo", "DNS              direct/system resolver"),
+            )
+        details = [
+            f"IPv4 TCP 80/443  {'proxied' if policy.ipv4_web_proxy else 'NOT PROXIED'}",
+            f"QUIC UDP/443     {'blocked' if policy.quic_blocked else 'NOT BLOCKED'}",
+            f"IPv6 bypass      {'blocked' if policy.ipv6_blocked else 'NOT BLOCKED'}",
+            "DNS              direct/system resolver",
+        ]
+        if not ctx.routing_active:
+            return DoctorCheck(
+                name=self.name, category=self.category,
+                status=DoctorCheckStatus.INFO,
+                message="disabled (no routed users currently active)",
+                details=tuple(details),
+            )
+        if not policy.healthy:
+            return DoctorCheck(
+                name=self.name, category=self.category,
+                status=DoctorCheckStatus.ERROR,
+                message="routing policy degraded",
+                fixable=bool(ctx.supervisor_running),
+                details=tuple(details + [f"Missing         {item}" for item in policy.missing]),
+            )
+
+        if not ctx.vm_public_ip or not ctx.routing_users:
+            return DoctorCheck(
+                name=self.name, category=self.category,
+                status=DoctorCheckStatus.OK,
+                message="web routing and leak protection installed",
+                details=tuple(details),
+            )
+
+        # The explicit SOCKS check is the control path; the following request
+        # is intentionally made as the routed UID to exercise nftables+redsocks.
+        proxy = ProxyChecker(
+            ProxyConfig(ctx.proxy_check_url, ctx.proxy_check_timeout),
+            TunnelConfig(ctx.tunnel_bind_host, ctx.tunnel_bind_port),
+        ).check(ctx.vm_public_ip)
+        if proxy.reachable and proxy.observed_ip == ctx.vm_public_ip:
+            details.append(f"SOCKS exit       {proxy.observed_ip}")
+        else:
+            details.append("SOCKS exit       unavailable")
+        for username in ctx.routing_users:
+            result = TransparentPathProbe(allow_sudo=ctx.allow_sudo).probe(
+                username, ctx.proxy_check_url, ctx.vm_public_ip, timeout=min(ctx.proxy_check_timeout, 10)
+            )
+            details.append(f"{username} transparent {result.classification}")
+            if result.classification == "LEAK_DETECTED":
+                details.extend((f"Expected IP      {ctx.vm_public_ip}", f"Observed IP      {result.observed_ip}"))
+                return DoctorCheck(
+                    name=self.name, category=self.category, status=DoctorCheckStatus.ERROR,
+                    message="LEAK DETECTED: transparent path exit IP mismatch", fixable=False,
+                    details=tuple(details),
+                )
+            if not result.success:
+                likely = "; likely redsocks transparent path failure" if proxy.reachable else ""
+                return DoctorCheck(
+                    name=self.name, category=self.category, status=DoctorCheckStatus.ERROR,
+                    message=f"TRANSPARENT_PATH_FAILED{likely}",
+                    fixable=proxy.reachable and result.classification == "TRANSPARENT_PATH_FAILED",
+                    details=tuple(details),
+                )
+        return DoctorCheck(
+            name=self.name, category=self.category, status=DoctorCheckStatus.OK,
+            message="web routing and transparent path verified", details=tuple(details),
+        )
 
 
 class ManagedTunnelHealthCheck(Check):

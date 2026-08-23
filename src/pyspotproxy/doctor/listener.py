@@ -14,6 +14,7 @@ from .models import (
     RedsocksState,
     SystemdServiceInfo,
 )
+from ..runtime_options import PrivilegedRunner
 
 
 _logger = logging.getLogger(__name__)
@@ -30,14 +31,12 @@ class PrivilegeEscalator(Protocol):
 class SudoPrivilegeEscalator:
     """Runs commands using sudo -n (non-interactive)."""
 
+    def __init__(self, allow_sudo: bool = True) -> None:
+        self._runner = PrivilegedRunner(allow_sudo=allow_sudo)
+
     def run(self, cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
         _logger.debug("Executing privileged command: %s", cmd)
-        return subprocess.run(
-            ["sudo", "-n"] + cmd,
-            capture_output=True,
-            text=True,
-            check=check,
-        )
+        return self._runner.run(cmd, capture_output=True, text=True, check=check)
 
 
 class ListenerInspector:

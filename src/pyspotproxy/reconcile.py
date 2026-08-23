@@ -78,14 +78,14 @@ class Reconciler:
     desired state. It does not maintain loop state; that belongs to Supervisor.
     """
 
-    def __init__(self, config: Config, verbose: bool = False) -> None:
+    def __init__(self, config: Config, verbose: bool = False, allow_sudo: bool = True) -> None:
         self._config = config
         self._verbose = verbose
         self._compute = GCPCompute(config.cloud.gcp)
         self._ssh_provisioner = SSHProvisioner(config.ssh)
         self._managed_tunnel = ManagedTunnel(config.ssh, config.tunnel)
-        self._redsocks = RedsocksManager(config.routing.redsocks, config.tunnel)
-        self._router = NftablesRouter()
+        self._redsocks = RedsocksManager(config.routing.redsocks, config.tunnel, allow_sudo=allow_sudo)
+        self._router = NftablesRouter(allow_sudo=allow_sudo)
 
     def inspect(self) -> SystemState:
         """Take a snapshot of the current system state.
@@ -225,11 +225,15 @@ class Reconciler:
             except ValueError:
                 _logger.debug("Configured user could not be resolved username=%s", username)
                 pass
+        policy = self._router.inspect_policy(
+            self._config.routing.ports,
+            self._config.routing.redsocks.bind_port,
+        )
         return RoutingComponentState(
             active=active,
             users_configured=len(config_uids),
             users_runtime=len(runtime_users),
-            state=ComponentState.HEALTHY if active else ComponentState.MISSING,
+            state=ComponentState.HEALTHY if policy.healthy else ComponentState.DEGRADED,
         )
 
     def _compute_operational_state(
@@ -242,7 +246,7 @@ class Reconciler:
         """Determine overall operational state."""
         if not vm.exists or not vm.running:
             return OperationalState.STOPPED
-        if tunnel.healthy and redsocks.listening and routing.active:
+        if tunnel.healthy and redsocks.listening and routing.active and routing.state == ComponentState.HEALTHY:
             return OperationalState.HEALTHY
         return OperationalState.DEGRADED
 
@@ -452,6 +456,7 @@ class Reconciler:
     def reconcile_routing(
         self,
         enable_routing: bool = True,
+        preserve_leak_protection: bool = False,
     ) -> ReconciliationResult:
         """Ensure nftables routing is configured for configured users.
 
@@ -471,6 +476,14 @@ class Reconciler:
 
         if not enable_routing:
             _logger.debug("Routing decision: disabled by safety/state request")
+            if preserve_leak_protection or getattr(self, "_fail_closed_routing", False):
+                self._router.enable(
+                    config_uids,
+                    list(self._config.routing.ports),
+                    self._config.routing.redsocks.bind_port,
+                    proxy_available=False,
+                )
+                return ReconciliationResult(success=True, message="Routing fail-closed protections active")
             if self._router.is_active():
                 _logger.info("Disabling routing...")
                 self._router.disable()
@@ -479,7 +492,11 @@ class Reconciler:
         if self._router.is_active():
             current_uids = set(self._router.get_runtime_uids())
             desired_uids = set(config_uids)
-            if current_uids == desired_uids:
+            policy = self._router.inspect_policy(
+                self._config.routing.ports,
+                self._config.routing.redsocks.bind_port,
+            )
+            if current_uids == desired_uids and policy.healthy:
                 _logger.debug("Routing state matches desired state; no action required")
                 return ReconciliationResult(
                     success=True,
@@ -529,18 +546,22 @@ class Reconciler:
             _logger.warning(
                 "Proxy unhealthy -> routing intentionally disabled"
             )
-            self.reconcile_routing(enable_routing=False)
+            self._fail_closed_routing = True
+            try:
+                self.reconcile_routing(enable_routing=False)
+            finally:
+                self._fail_closed_routing = False
             elapsed = time.monotonic() - started
             result = ReconciliationResult(
                 success=False,
-                message="Proxy path unhealthy, routing disabled for safety",
+                message="Proxy path unhealthy, routing fail-closed protections active",
                 state=self.inspect(),
                 changed=1,
-                components={"vm": "ready", "tunnel": "ready", "proxy": "unhealthy", "routing": "disabled"},
+                components={"vm": "ready", "tunnel": "ready", "proxy": "unhealthy", "routing": "fail-closed"},
                 elapsed=elapsed,
             )
             _logger.debug(
-                "Reconciliation summary changed=%s healthy=%s vm=%s tunnel=%s redsocks=unchanged routing=disabled elapsed=%.2fs",
+                "Reconciliation summary changed=%s healthy=%s vm=%s tunnel=%s redsocks=unchanged routing=fail-closed elapsed=%.2fs",
                 result.changed, result.success, vm_result.message, tunnel_result.message, elapsed,
             )
             return result
@@ -549,7 +570,11 @@ class Reconciler:
             redsocks_result = self.reconcile_redsocks()
         except ReconciliationError:
             _logger.warning("Redsocks unhealthy -> routing intentionally disabled")
-            self.reconcile_routing(enable_routing=False)
+            self._fail_closed_routing = True
+            try:
+                self.reconcile_routing(enable_routing=False)
+            finally:
+                self._fail_closed_routing = False
             raise
         routing_result = self.reconcile_routing(enable_routing=enable_routing)
 

@@ -93,6 +93,21 @@ class TestNftablesRouterGenerateRuleset:
 
         assert f"meta skuid @{router.SET_NAME}" in script
 
+    def test_fail_closed_rules_block_quic_and_ipv6(self) -> None:
+        router = NftablesRouter()
+        script = router._generate_ruleset([1005], [80, 443], 12345)
+
+        assert "udp dport 443 reject" in script
+        assert "table ip6 pyspotproxy_leak" in script
+        assert "ip6 daddr != ::1 reject" in script
+
+    def test_unavailable_proxy_rejects_web_tcp(self) -> None:
+        router = NftablesRouter()
+        script = router._generate_ruleset([1005], [80, 443], 12345, proxy_available=False)
+
+        assert "tcp dport { 80, 443 } reject with tcp reset" in script
+        assert "redirect to :12345" not in script
+
 
 class TestNftablesRouterEnable:
     """Tests for enabling routing."""
@@ -342,6 +357,22 @@ class TestNftablesRouterIsActive:
         with patch.object(router, "table_exists", return_value=True):
             with patch.object(router, "set_exists", return_value=False):
                 assert router.is_active() is False
+
+
+class TestNftablesRouterPolicyInspection:
+    def test_reports_missing_protection(self) -> None:
+        router = NftablesRouter()
+        with patch.object(router, "_list_table", side_effect=[
+            "table ip pyspotproxy { meta skuid @routed_users tcp dport { 80, 443 } redirect to :12345 }",
+            "",
+            "",
+        ]):
+            policy = router.inspect_policy([80, 443], 12345)
+
+        assert policy.ipv4_web_proxy
+        assert not policy.quic_blocked
+        assert not policy.ipv6_blocked
+        assert not policy.healthy
 
 
 class TestNftablesRouterGetRuntimeUids:

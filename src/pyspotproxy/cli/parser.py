@@ -91,7 +91,7 @@ class RichHelpFormatter(argparse.RawDescriptionHelpFormatter):
         return "\n".join(lines)
 
     def format_usage(self) -> str:
-        return f"usage: {self._prog} [-h] [-v] [--config CONFIG] [--cli-style {{unicode,ascii}}] [--monochrome] COMMAND ..."
+        return f"usage: {self._prog} [-h] [-v] [--sudo] [--config CONFIG] [--cli-style {{unicode,ascii}}] [--monochrome] COMMAND ..."
 
     def _prog_actions(self) -> list[argparse.Action]:
         """Get parser-level actions."""
@@ -103,7 +103,7 @@ class RichHelpFormatter(argparse.RawDescriptionHelpFormatter):
         return []
 
     def format_usage(self) -> str:
-        return f"usage: {self._prog} [-h] [-v] [--config CONFIG] [--cli-style {{unicode,ascii}}] [--monochrome] COMMAND ..."
+        return f"usage: {self._prog} [-h] [-v] [--sudo] [--config CONFIG] [--cli-style {{unicode,ascii}}] [--monochrome] COMMAND ..."
 
     def format_version(self) -> str:
         return ""

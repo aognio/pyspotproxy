@@ -1,13 +1,13 @@
 # PySpotProxy
 
 PySpotProxy routes traffic from selected local Linux users through one ephemeral
-Google Cloud Spot VM. It manages the VM, a persistent SSH SOCKS tunnel, the
+Google Cloud VM. It manages the VM, a persistent SSH SOCKS tunnel, the
 system `redsocks` adapter, and per-user `nftables` routing while continuously
 reconciling the configured state.
 
 PySpotProxy 0.1 is intentionally a **single-proxy** release:
 
-- one Spot VM;
+- one GCP VM (Spot or Standard);
 - one SSH SOCKS tunnel;
 - one system `redsocks.service` instance; and
 - multiple configured local users sharing that proxy.
@@ -29,11 +29,11 @@ configured Linux users
  managed SSH SOCKS :1080
           │
           ▼
-   GCP Spot VM ── Internet
+   GCP VM ── Internet
 ```
 
-The supervisor repeatedly checks and repairs this path. If the VM is
-preempted, PySpotProxy detects the replacement, handles the managed SSH
+The supervisor repeatedly checks and repairs this path. For Spot VMs, if the VM
+is preempted, PySpotProxy detects the replacement, handles the managed SSH
 known-host lifecycle, creates a new tunnel, verifies the exit IP, and restores
 routing. Routing is never enabled toward an unverified proxy path.
 
@@ -89,8 +89,9 @@ cp config.toml.example config.toml
 
 The complete supported 0.1 configuration is in `config.toml.example`:
 
-- `[cloud.gcp]`: project, zone, and region;
-- `[cloud.gcp.instance]`: VM name, machine type, image, disk, and Spot setting;
+- `[cloud.gcp]`: project, zone, region, and preferred fallback zones;
+- `[cloud.gcp.instance]`: VM name, machine type, image, disk, Spot setting,
+  automatic restart policy, and network tags;
 - `[ssh]`: username, private/public key paths, SSH port, total readiness timing,
   retry interval, and the short `probe_timeout` used for repeated SSH readiness checks;
 - `[monitoring]`: reconciliation interval in seconds;
@@ -119,6 +120,39 @@ are fixed. Enable and start the system service after configuring it:
 ```bash
 sudo systemctl enable --now redsocks.service
 ```
+
+### Cloud instance options
+
+```toml
+[cloud.gcp]
+project = "my-project"
+zone = "us-central1-a"
+region = "us-central1"
+preferred_zones = ["us-central1-b", "us-central1-c"]
+
+[cloud.gcp.instance]
+name = "spotproxy-vm"
+machine_type = "e2-micro"
+image_project = "ubuntu-os-cloud"
+image_family = "ubuntu-2404-lts-amd64"
+disk_size_gb = 10
+disk_type = "pd-standard"
+spot = true
+automatic_restart = true
+tags = ["proxy"]
+```
+
+**Spot vs Standard**: set `spot = true` for preemptible Spot VMs (cheaper but
+may be reclaimed), or `spot = false` for standard on-demand VMs (full price,
+guaranteed uptime). The `automatic_restart` setting applies to standard VMs
+only; Spot VMs always use `automatic_restart = false`.
+
+**Zone fallback**: if `zone` is unavailable (quota exhausted, capacity issues),
+PySpotProxy tries each zone in `preferred_zones` in order before failing. Set
+this to zones in the same region for best results.
+
+**Network tags**: optional GCP network tags applied to the VM instance. Useful
+for targeting firewall rules.
 
 ## First run
 
@@ -236,7 +270,7 @@ journalctl -u pyspotproxy.service -f
 The unit runs `start --foreground`, so systemd supervises the actual
 PySpotProxy process. It does not run `pyspotproxy stop` on service stop; a
 systemd restart therefore stops supervision without intentionally destroying
-the Spot VM. The singleton runtime lock protects against competing CLI and
+the managed VM. The singleton runtime lock protects against competing CLI and
 systemd supervisors.
 
 ## Uninstall
@@ -264,7 +298,7 @@ SSH keys.
 
 ## Limitations
 
-Version 0.1 supports one GCP Spot VM and one proxy path. It does not provide
+Version 0.1 supports one GCP VM and one proxy path. It does not provide
 multiple proxies, a GUI, an HTTP API, persistent event storage, provider
 abstraction, or routing protocols other than the current nftables/redsocks
 path. Cloud credentials, quotas, firewall rules, and local root privileges

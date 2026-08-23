@@ -2,6 +2,7 @@
 project = "your-gcp-project-id"
 zone = "your-gcp-zone"
 region = "your-gcp-region"
+preferred_zones = ["your-fallback-zone-1", "your-fallback-zone-2"]
 
 [cloud.gcp.instance]
 name = "spotproxy-vm"
@@ -11,6 +12,8 @@ image_family = "your-image-family"
 disk_size_gb = 10
 disk_type = "pd-standard"
 spot = true
+automatic_restart = true
+tags = ["proxy"]
 
 [ssh]
 username = "your-username"

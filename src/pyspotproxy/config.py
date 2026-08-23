@@ -12,6 +12,8 @@ class GCPInstanceConfig:
     disk_size_gb: int
     disk_type: str
     spot: bool
+    automatic_restart: bool = True
+    tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,7 @@ class GCPConfig:
     zone: str
     region: str
     instance: GCPInstanceConfig
+    preferred_zones: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,6 +110,8 @@ class Config:
             disk_size_gb=instance_data["disk_size_gb"],
             disk_type=instance_data["disk_type"],
             spot=instance_data["spot"],
+            automatic_restart=instance_data.get("automatic_restart", True),
+            tags=tuple(instance_data.get("tags", [])),
         )
 
         gcp_config = GCPConfig(
@@ -114,6 +119,7 @@ class Config:
             zone=gcp_data["zone"],
             region=gcp_data["region"],
             instance=instance_config,
+            preferred_zones=tuple(gcp_data.get("preferred_zones", [])),
         )
 
         cloud_config = CloudConfig(
